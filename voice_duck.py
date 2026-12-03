@@ -215,14 +215,24 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
 
-def start_mouse_hook(get_rect, on_press):
+WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
+
+
+def start_hooks(get_rect, on_press, on_foreground):
+    """前台窗口变化用事件通知（不轮询）；只有 Claude 在前台时才挂鼠标钩子，
+    打游戏、看视频时完全不碰鼠标输入。on_foreground(is_claude) 在前台切换时调用。"""
     user32 = ctypes.windll.user32
     user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
     user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
     user32.SetWindowsHookExW.restype = wt.HHOOK
+    user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, WINEVENTPROC, wt.DWORD, wt.DWORD, wt.DWORD]
+    user32.SetWinEventHook.restype = wt.HANDLE
+    user32.GetForegroundWindow.restype = wt.HWND
+    state = {"mouse": None}
 
-    def proc(code, wparam, lparam):
+    def mouse_proc(code, wparam, lparam):
         if code == 0 and wparam == 0x0201:  # WM_LBUTTONDOWN
             r = get_rect()
             if r:
@@ -231,19 +241,43 @@ def start_mouse_hook(get_rect, on_press):
                     on_press()
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
+    mouse_cb = HOOKPROC(mouse_proc)
+
+    def is_claude(hwnd):
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        try:
+            return psutil.Process(pid.value).name().lower() == "claude.exe"
+        except Exception:
+            return False
+
+    def apply(hwnd):
+        fg = bool(hwnd) and is_claude(hwnd)
+        if fg and not state["mouse"]:
+            state["mouse"] = user32.SetWindowsHookExW(14, mouse_cb, None, 0)  # WH_MOUSE_LL
+        elif not fg and state["mouse"]:
+            user32.UnhookWindowsHookEx(state["mouse"])
+            state["mouse"] = None
+        on_foreground(fg)
+
+    def win_proc(hook, event, hwnd, obj, child, thread, ms):
+        apply(hwnd)
+
+    win_cb = WINEVENTPROC(win_proc)
+
     def run():
-        cb = HOOKPROC(proc)
-        run.cb = cb  # 防止被回收
-        h = user32.SetWindowsHookExW(14, cb, None, 0)  # WH_MOUSE_LL
-        if not h:
-            log("鼠标钩子安装失败")
-            return
+        run.refs = (mouse_cb, win_cb)  # 防止被回收
+        # EVENT_SYSTEM_FOREGROUND=3, WINEVENT_OUTOFCONTEXT=0
+        if not user32.SetWinEventHook(3, 3, None, win_cb, 0, 0, 0):
+            log("前台事件钩子安装失败")
+        apply(user32.GetForegroundWindow())
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
     threading.Thread(target=run, daemon=True).start()
+
 
 def single_instance():
     ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\voice_duck_mutex")
@@ -278,6 +312,8 @@ class App:
         self.enabled = True
         self.stop = threading.Event()
         self.click = threading.Event()
+        self.wake = threading.Event()
+        self.fg_claude = False
         self.saved = None
         self.status = "idle"
         self.icons = {k: make_icon(c) for k, c in COLORS.items()}
@@ -305,6 +341,10 @@ class App:
             log(f"压低比例改为 {r}")
         return f
 
+    def on_fg(self, is_claude):
+        self.fg_claude = is_claude
+        self.wake.set()
+
     def toggle(self):
         self.enabled = not self.enabled
         log("启用" if self.enabled else "暂停")
@@ -328,12 +368,21 @@ class App:
                 except Exception as e:
                     log(f"恢复残留状态失败: {e}")
             det = Detector(self.cfg)
-            start_mouse_hook(lambda: det.rect if self.enabled and self.saved is None else None, self.click.set)
+            start_hooks(lambda: det.rect if self.enabled and self.saved is None else None, self.click.set, self.on_fg)
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
             try:
                 while not self.stop.is_set():
                     try:
-                        clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
+                        if saved is not None:           # 录音中：快速轮询，结束就恢复
+                            clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
+                        elif self.fg_claude:            # 待命：开始由鼠标钩子即时触发，轮询可以慢一点
+                            clicked = self.click.wait(max(self.cfg["poll_ms"], 200) / 1000)
+                        else:
+                            self.wake.wait(5)           # Claude 不在前台：不轮询，等前台切换事件
+                            self.wake.clear()
+                            clicked = self.click.is_set()
+                            if not self.fg_claude and not clicked:
+                                continue
                         self.click.clear()
                         now = time.time()
                         if not self.enabled:
