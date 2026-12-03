@@ -1,0 +1,395 @@
+"""voice_duck: Claude 桌面版语音听写时，自动压低其他程序的音量，结束后恢复。
+
+检测方式：用 UI Automation 读 Claude 窗口里语音按钮的名字。
+  空闲时叫 "Press and hold to record"，录音时变成 "Stop dictation"。
+压低方式：对每个播放设备上除 Claude 以外的程序会话，把音量乘以 DUCK_RATIO。
+原音量存进 state.json，程序崩溃或被杀后下次启动会先恢复。
+"""
+import json, os, sys, time, logging, ctypes, threading
+import comtypes, psutil
+import uiautomation as auto
+from comtypes import CLSCTX_ALL
+from pycaw.pycaw import IAudioSessionManager2, IAudioSessionControl2, ISimpleAudioVolume
+from pycaw.constants import CLSID_MMDeviceEnumerator
+from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(HERE, "config.json")
+STATE_PATH = os.path.join(HERE, "state.json")
+LOG_PATH = os.path.join(HERE, "voice_duck.log")
+
+DEFAULT_CFG = {
+    "duck_ratio": 0.1,          # 录音时其他程序音量 = 原音量 x 这个比例
+    "poll_ms": 50,              # 检查按钮的间隔（读缓存，几乎零开销）
+    "exclude": ["claude.exe"],  # 不压低的程序
+    "recording_names": ["Stop dictation", "Cancel dictation", "Finish dictation"],
+    "idle_names": ["Press and hold to record"],
+}
+
+from logging.handlers import RotatingFileHandler
+# 日志上限：单个 256 KB，保留 1 个旧文件（voice_duck.log.1），总共不超过约 512 KB
+_h = RotatingFileHandler(LOG_PATH, maxBytes=256 * 1024, backupCount=1, encoding="utf-8")
+_h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_h])
+log = logging.info
+
+
+def load_cfg():
+    cfg = dict(DEFAULT_CFG)
+    if os.path.exists(CFG_PATH):
+        try:
+            cfg.update(json.load(open(CFG_PATH, encoding="utf-8")))
+        except Exception as e:
+            log(f"config.json 读取失败，用默认值: {e}")
+    else:
+        json.dump(DEFAULT_CFG, open(CFG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    return cfg
+
+
+# ---------- 音量 ----------
+def render_sessions():
+    """遍历所有播放设备上的会话，产出 (key, 进程名, ISimpleAudioVolume)。"""
+    enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, CLSCTX_ALL)
+    coll = enum.EnumAudioEndpoints(0, 1)  # eRender, ACTIVE
+    for i in range(coll.GetCount()):
+        dev = coll.Item(i)
+        devid = dev.GetId()
+        mgr = dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None).QueryInterface(IAudioSessionManager2)
+        se = mgr.GetSessionEnumerator()
+        for j in range(se.GetCount()):
+            s = se.GetSession(j)
+            c = s.QueryInterface(IAudioSessionControl2)
+            pid = c.GetProcessId()
+            if not pid:
+                continue
+            try:
+                name = psutil.Process(pid).name()
+            except Exception:
+                continue
+            key = f"{devid}|{c.GetSessionInstanceIdentifier()}"
+            yield key, name, s.QueryInterface(ISimpleAudioVolume)
+
+
+def save_state(state):
+    tmp = STATE_PATH + ".tmp"
+    json.dump(state, open(tmp, "w", encoding="utf-8"))
+    os.replace(tmp, STATE_PATH)
+
+
+def duck(cfg):
+    excl = {x.lower() for x in cfg["exclude"]}
+    saved = {}
+    for key, name, vol in render_sessions():
+        if name.lower() in excl:
+            continue
+        v = vol.GetMasterVolume()
+        saved[key] = v
+        save_state(saved)          # 先存后改，崩溃也能恢复
+        vol.SetMasterVolume(v * cfg["duck_ratio"], None)
+    log(f"压低 {len(saved)} 个会话")
+    return saved
+
+
+def restore(saved):
+    if not saved:
+        return
+    n = 0
+    for key, name, vol in render_sessions():
+        if key in saved:
+            vol.SetMasterVolume(saved[key], None)
+            n += 1
+    if os.path.exists(STATE_PATH):
+        os.remove(STATE_PATH)
+    log(f"恢复 {n} 个会话")
+
+
+# ---------- 检测 ----------
+class Detector:
+    """读 Claude 语音按钮的名字。缓存按钮和它的上层容器，平时只读缓存（几乎零开销），
+    定期或缓存失效时只在容器里重扫（约 25 ms），容器也失效才扫整个窗口（约 0.2 s）。"""
+    SCOPE_UP = 5  # 容器 = 按钮往上第 5 层（输入框区域，约 60 个节点）
+
+    def __init__(self, cfg):
+        self.rec = set(cfg["recording_names"])
+        self.idle = set(cfg["idle_names"])
+        self.names = self.rec | self.idle
+        self.btn = None
+        self.scope = None
+        self.rect = None          # 空闲按钮的屏幕坐标 (l, t, r, b)，给鼠标钩子用
+        self.next_scan = 0
+        self.next_verify = 0
+        self.next_proc = 0
+        self.claude_up = False
+        self.backoff = 0.1
+
+    def _find_in(self, ctl, depth):
+        b = ctl.ButtonControl(searchDepth=depth, Compare=lambda c, d: c.Name in self.names)
+        return b if b.Exists(0, 0) else None
+
+    def _full_scan(self):
+        pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
+        for w in auto.GetRootControl().GetChildren():
+            if w.ProcessId in pids and w.Name == "Claude":
+                b = self._find_in(w, 40)
+                if b:
+                    a = b
+                    for _ in range(self.SCOPE_UP):
+                        p = a.GetParentControl()
+                        if not p:
+                            break
+                        a = p
+                    self.scope = a
+                    return b
+        self.scope = None
+        return None
+
+    def _rescan(self, allow_full):
+        b = None
+        if self.scope is not None:
+            try:
+                b = self._find_in(self.scope, self.SCOPE_UP + 3)
+            except Exception:
+                b = None
+        if b is None and allow_full:
+            try:   # 界面正在变化时会抛 UIA_E_ELEMENTNOTAVAILABLE，下一轮再扫即可
+                b = self._full_scan()
+            except Exception:
+                b = None
+        self.btn = b
+
+    def _claude_running(self, now):
+        if now >= self.next_proc:
+            self.next_proc = now + 3
+            self.claude_up = any((p.info["name"] or "").lower() == "claude.exe" for p in psutil.process_iter(["name"]))
+        return self.claude_up
+
+    def _read(self):
+        if self.btn is None:
+            return None
+        try:
+            name = self.btn.Element.CurrentName
+            if name in self.idle:
+                r = self.btn.Element.CurrentBoundingRectangle
+                self.rect = (r.left, r.top, r.right, r.bottom)
+                return False
+            if name in self.rec:
+                return True
+        except Exception:
+            pass
+        return None
+
+    def recording(self, ducking=False):
+        """True=在录, False=没在录, None=找不到按钮。
+        开销控制：按钮在时只读缓存；定期在容器里核对一次（录音中 0.25 s，平时 2 s）；
+        按钮不在时按退避间隔重扫（0.1 s 起，最长 3 s）；Claude 没开时什么都不扫。"""
+        now = time.time()
+        if not self._claude_running(now):
+            self.btn = self.scope = self.rect = None
+            return None
+        if self.btn is not None and now >= self.next_verify:
+            self.next_verify = now + (0.25 if ducking else 2.0)
+            self._rescan(allow_full=False)
+        r = self._read()
+        if r is not None:
+            self.backoff = 0.1
+            return r
+        if now >= self.next_scan:
+            self._rescan(allow_full=True)
+            r = self._read()
+            if r is None:
+                self.backoff = min(self.backoff * 2, 3.0)
+            else:
+                self.backoff = 0.1
+            self.next_scan = now + self.backoff
+            self.next_verify = now + (0.25 if ducking else 2.0)
+        return r
+
+
+# ---------- 鼠标钩子：点到语音按钮的瞬间就压低，不等界面变化 ----------
+import ctypes.wintypes as wt
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", wt.POINT), ("mouseData", wt.DWORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+
+def start_mouse_hook(get_rect, on_press):
+    user32 = ctypes.windll.user32
+    user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_ssize_t
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    user32.SetWindowsHookExW.restype = wt.HHOOK
+
+    def proc(code, wparam, lparam):
+        if code == 0 and wparam == 0x0201:  # WM_LBUTTONDOWN
+            r = get_rect()
+            if r:
+                pt = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.pt
+                if r[0] <= pt.x < r[2] and r[1] <= pt.y < r[3]:
+                    on_press()
+        return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def run():
+        cb = HOOKPROC(proc)
+        run.cb = cb  # 防止被回收
+        h = user32.SetWindowsHookExW(14, cb, None, 0)  # WH_MOUSE_LL
+        if not h:
+            log("鼠标钩子安装失败")
+            return
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    threading.Thread(target=run, daemon=True).start()
+
+def single_instance():
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\voice_duck_mutex")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(0)
+
+
+# ---------- 托盘 ----------
+import threading
+import pystray
+from PIL import Image, ImageDraw
+
+COLORS = {"idle": (46, 160, 67), "ducking": (218, 54, 51), "paused": (140, 140, 140), "nobutton": (210, 153, 34)}
+TIPS = {"idle": "voice-duck：待命", "ducking": "voice-duck：正在压低音量", "paused": "voice-duck：已暂停",
+        "nobutton": "voice-duck：没找到 Claude 语音按钮"}
+RATIOS = [0.05, 0.1, 0.2, 0.3, 0.5]
+
+
+def make_icon(color):
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((20, 6, 44, 38), radius=12, fill=color)          # 话筒头
+    d.arc((12, 20, 52, 50), start=0, end=180, fill=color, width=5)       # 话筒托
+    d.line((32, 50, 32, 58), fill=color, width=5)
+    d.line((22, 58, 42, 58), fill=color, width=5)
+    return img
+
+
+class App:
+    def __init__(self):
+        self.cfg = load_cfg()
+        self.enabled = True
+        self.stop = threading.Event()
+        self.click = threading.Event()
+        self.saved = None
+        self.status = "idle"
+        self.icons = {k: make_icon(c) for k, c in COLORS.items()}
+        self.tray = pystray.Icon("voice-duck", self.icons["idle"], TIPS["idle"], menu=self.menu())
+
+    def menu(self):
+        M = pystray.MenuItem
+        ratio_items = [M(f"{int(r * 100)}%", self.set_ratio(r), checked=lambda i, r=r: abs(self.cfg["duck_ratio"] - r) < 1e-6, radio=True)
+                       for r in RATIOS]
+        return pystray.Menu(
+            M(lambda i: TIPS[self.status], None, enabled=False),
+            pystray.Menu.SEPARATOR,
+            M("启用", self.toggle, checked=lambda i: self.enabled, default=True),
+            M("录音时其他声音降到", pystray.Menu(*ratio_items)),
+            M("打开日志", lambda: os.startfile(LOG_PATH)),
+            M("打开设置文件", lambda: os.startfile(CFG_PATH)),
+            pystray.Menu.SEPARATOR,
+            M("退出", self.quit),
+        )
+
+    def set_ratio(self, r):
+        def f():
+            self.cfg["duck_ratio"] = r
+            json.dump(self.cfg, open(CFG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+            log(f"压低比例改为 {r}")
+        return f
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        log("启用" if self.enabled else "暂停")
+
+    def quit(self):
+        self.stop.set()
+        self.tray.stop()
+
+    def set_status(self, s):
+        if s != self.status:
+            self.status = s
+            self.tray.icon = self.icons[s]
+            self.tray.title = TIPS[s]
+            self.tray.update_menu()
+
+    def worker(self):
+        with auto.UIAutomationInitializerInThread():
+            if os.path.exists(STATE_PATH):  # 上次没恢复就退出了
+                try:
+                    restore(json.load(open(STATE_PATH, encoding="utf-8")))
+                except Exception as e:
+                    log(f"恢复残留状态失败: {e}")
+            det = Detector(self.cfg)
+            start_mouse_hook(lambda: det.rect if self.enabled and self.saved is None else None, self.click.set)
+            saved, lost_since, none_since, pending_until = None, None, time.time(), None
+            try:
+                while not self.stop.is_set():
+                    try:
+                        clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
+                        self.click.clear()
+                        now = time.time()
+                        if not self.enabled:
+                            if saved is not None:
+                                restore(saved); saved = None
+                            self.saved = None
+                            self.set_status("paused")
+                            continue
+                        if clicked and saved is None:
+                            log("点到语音按钮，立即压低")
+                            saved = duck(self.cfg)
+                            pending_until = now + 1.5     # 1.5 秒内界面没进入录音就恢复
+                        r = det.recording(ducking=saved is not None)
+                        if r:
+                            pending_until = None
+                            if saved is None:
+                                log("开始录音")
+                                saved = duck(self.cfg)
+                        elif r is False and saved is not None:
+                            if not (pending_until and now < pending_until):
+                                log("点了但没进入录音，恢复" if pending_until else "结束录音")
+                                restore(saved); saved = None; pending_until = None
+                        if r is None and saved is not None and not (pending_until and now < pending_until):
+                            lost_since = lost_since or now  # 录音中按钮找不到了，8 秒后恢复
+                            if now - lost_since > 8:
+                                log("按钮丢失，恢复音量")
+                                restore(saved); saved = None; pending_until = None
+                        else:
+                            lost_since = None
+                        self.saved = saved
+                        none_since = (none_since or now) if r is None else None
+                        if saved is not None:
+                            self.set_status("ducking")
+                        elif none_since and now - none_since > 5:
+                            self.set_status("nobutton")
+                        else:
+                            self.set_status("idle")
+                    except Exception as e:
+                        log(f"循环出错: {e!r}")
+                        time.sleep(0.1)
+            finally:
+                restore(saved)
+                log("退出")
+
+    def run(self):
+        threading.Thread(target=self.worker, daemon=False).start()
+        self.tray.run()
+        self.stop.set()
+
+
+def main():
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # 坐标统一用物理像素
+    single_instance()
+    log("启动")
+    App().run()
+
+
+if __name__ == "__main__":
+    main()

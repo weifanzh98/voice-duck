@@ -1,0 +1,8 @@
+config.json
+state.json
+state.json.tmp
+*.log
+*.log.*
+__pycache__/
+# local notes for this machine
+CLAUDE.md

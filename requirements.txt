@@ -1,0 +1,6 @@
+pycaw>=20240316
+comtypes>=1.4
+uiautomation>=2.0.20
+psutil>=5.9
+pystray>=0.19
+pillow>=10
