@@ -23,7 +23,7 @@ DEFAULT_CFG = {
     "poll_ms": 50,              # 检查按钮的间隔（读缓存，几乎零开销）
     "exclude": ["claude.exe"],  # 不压低的程序
     "recording_names": ["Stop dictation", "Cancel dictation", "Finish dictation"],
-    "idle_names": ["Press and hold to record"],
+    "idle_names": ["Press and hold to record", "Dictate"],  # Code 页 / Chat 页的空闲按钮
 }
 
 from logging.handlers import RotatingFileHandler
@@ -38,7 +38,11 @@ def load_cfg():
     cfg = dict(DEFAULT_CFG)
     if os.path.exists(CFG_PATH):
         try:
-            cfg.update(json.load(open(CFG_PATH, encoding="utf-8")))
+            user = json.load(open(CFG_PATH, encoding="utf-8-sig"))
+            for k in ("recording_names", "idle_names", "exclude"):   # 名单取并集，新版本加的名字不会被旧配置盖掉
+                if k in user:
+                    user[k] = list(dict.fromkeys(DEFAULT_CFG[k] + user[k]))
+            cfg.update(user)
         except Exception as e:
             log(f"config.json 读取失败，用默认值: {e}")
     else:
@@ -129,7 +133,7 @@ class Detector:
     def _full_scan(self):
         pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
         for w in auto.GetRootControl().GetChildren():
-            if w.ProcessId in pids and w.Name == "Claude":
+            if w.ProcessId in pids:
                 b = self._find_in(w, 40)
                 if b:
                     a = b
@@ -142,6 +146,25 @@ class Detector:
                     return b
         self.scope = None
         return None
+
+    def dump_buttons(self):
+        """诊断用：列出所有 Claude 窗口里可能和语音有关的按钮名字（只在异常时调用，约 0.5 s）。"""
+        out = []
+        try:
+            pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
+            for w in auto.GetRootControl().GetChildren():
+                if w.ProcessId not in pids:
+                    continue
+                for c, d in auto.WalkControl(w, maxDepth=45):
+                    if c.ControlTypeName == "ButtonControl":
+                        n = c.Name or ""
+                        if n and not n.startswith(("Show message actions", "More options", "Copy", "Fork", "Pin", "Read aloud", "Rewind", "Edit")):
+                            out.append(n)
+                out.append(f"[window: {w.Name!r}]")
+        except Exception as e:
+            out.append(f"dump error {e!r}")
+        keep = [n for n in out if n.startswith("[window") or any(k in n.lower() for k in ("dictat", "record", "listen", "transcrib", "voice", "mic", "stop", "cancel", "finish", "send"))]
+        return keep
 
     def _rescan(self, allow_full):
         b = None
@@ -406,7 +429,12 @@ class App:
                                 log("点了但没进入录音，恢复" if pending_until else "结束录音")
                                 restore(saved); saved = None; pending_until = None
                         if r is None and saved is not None and not (pending_until and now < pending_until):
-                            lost_since = lost_since or now  # 录音中按钮找不到了，8 秒后恢复
+                            if not lost_since:
+                                lost_since = now  # 录音中按钮找不到了，8 秒后恢复
+                                lost_dumped = False
+                            if not lost_dumped and now - lost_since > 1:
+                                lost_dumped = True
+                                log(f"录音中找不到按钮，当前 Claude 按钮: {det.dump_buttons()}")
                             if now - lost_since > 8:
                                 log("按钮丢失，恢复音量")
                                 restore(saved); saved = None; pending_until = None

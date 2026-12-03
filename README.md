@@ -8,7 +8,7 @@ Automatically lowers ("ducks") other apps' volume while you dictate with the voi
 
 ## How it works
 
-- **Detection**: reads the dictation button in the Claude window through Windows UI Automation. When idle the button is named `Press and hold to record`; while recording it becomes `Stop dictation` (press-and-hold) or `Cancel dictation` / `Finish dictation` (click mode).
+- **Detection**: reads the dictation button in the Claude window through Windows UI Automation. When idle the button is named `Press and hold to record` (Code tab) or `Dictate` (Chat tab); while recording it becomes `Stop dictation` (press-and-hold) or `Cancel dictation` / `Finish dictation` (click mode).
 - **Instant trigger**: a low-level mouse hook (installed only while Claude is the foreground window) ducks the moment you press on the dictation button, before the UI even changes. If recording doesn't start within 1.5 s, volume is restored.
 - **Ducking**: uses per-app volume (Core Audio `ISimpleAudioVolume`). Every audio session except Claude is multiplied by `duck_ratio` (default 0.1, i.e. 10%), proportional rather than fixed.
 - **Safe restore**: original volumes are written to `state.json` before being changed, so a crash or kill is recovered on the next start.
