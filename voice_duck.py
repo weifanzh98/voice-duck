@@ -108,50 +108,63 @@ def restore(saved):
 
 
 # ---------- 检测 ----------
+from uiautomation.uiautomation import _AutomationClient
+
+UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_ButtonControlTypeId = 30005, 30003, 50000
+TreeScope_Descendants = 4
+
+
 class Detector:
-    """读 Claude 语音按钮的名字。缓存按钮和它的上层容器，平时只读缓存（几乎零开销），
-    定期或缓存失效时只在容器里重扫（约 25 ms），容器也失效才扫整个窗口（约 0.2 s）。"""
-    SCOPE_UP = 5  # 容器 = 按钮往上第 5 层（输入框区域，约 60 个节点）
+    """读 Claude 语音按钮的名字。
+    查找用 UIA 原生 FindFirst + 名字条件：遍历在 Claude 进程里完成，本进程每次只花约 2 ms
+    （以前在 Python 里逐个节点遍历，一次要 0.2~0.3 s，开销主要来自这里）。
+    平时只读缓存按钮的名字；定期用 FindFirst 核对（录音中 0.5 s，平时 2 s）；
+    找不到时按退避间隔重找（0.1 s 起，最长 3 s）；Claude 没开时什么都不做。"""
 
     def __init__(self, cfg):
         self.rec = set(cfg["recording_names"])
         self.idle = set(cfg["idle_names"])
-        self.names = self.rec | self.idle
-        self.btn = None
-        self.scope = None
+        self.btn = None           # 原生 IUIAutomationElement
         self.rect = None          # 空闲按钮的屏幕坐标 (l, t, r, b)，给鼠标钩子用
+        self.windows = []         # Claude 顶层窗口（原生元素）
+        self.next_windows = 0
         self.next_scan = 0
         self.next_verify = 0
         self.next_proc = 0
         self.claude_up = False
         self.backoff = 0.1
+        ua = _AutomationClient.instance().IUIAutomation
+        cond = None
+        for n in sorted(self.rec | self.idle):
+            c = ua.CreatePropertyCondition(UIA_NamePropertyId, n)
+            cond = c if cond is None else ua.CreateOrCondition(cond, c)
+        self.cond = ua.CreateAndCondition(cond, ua.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_ButtonControlTypeId))
 
-    def _find_in(self, ctl, depth):
-        b = ctl.ButtonControl(searchDepth=depth, Compare=lambda c, d: c.Name in self.names)
-        return b if b.Exists(0, 0) else None
+    def _claude_pids(self):
+        return {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
 
-    def _full_scan(self):
-        pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
-        for w in auto.GetRootControl().GetChildren():
-            if w.ProcessId in pids:
-                b = self._find_in(w, 40)
-                if b:
-                    a = b
-                    for _ in range(self.SCOPE_UP):
-                        p = a.GetParentControl()
-                        if not p:
-                            break
-                        a = p
-                    self.scope = a
-                    return b
-        self.scope = None
+    def _refresh_windows(self, now):
+        self.next_windows = now + 10
+        pids = self._claude_pids()
+        self.windows = [w.Element for w in auto.GetRootControl().GetChildren() if w.ProcessId in pids]
+
+    def _find(self, now):
+        if now >= self.next_windows or not self.windows:
+            self._refresh_windows(now)
+        for w in self.windows:
+            try:
+                e = w.FindFirst(TreeScope_Descendants, self.cond)
+                if e:
+                    return e
+            except Exception:   # 窗口已关闭或界面正在变化（UIA_E_ELEMENTNOTAVAILABLE）
+                self.next_windows = 0
         return None
 
     def dump_buttons(self):
         """诊断用：列出所有 Claude 窗口里可能和语音有关的按钮名字（只在异常时调用，约 0.5 s）。"""
         out = []
         try:
-            pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
+            pids = self._claude_pids()
             for w in auto.GetRootControl().GetChildren():
                 if w.ProcessId not in pids:
                     continue
@@ -163,37 +176,23 @@ class Detector:
                 out.append(f"[window: {w.Name!r}]")
         except Exception as e:
             out.append(f"dump error {e!r}")
-        keep = [n for n in out if n.startswith("[window") or any(k in n.lower() for k in ("dictat", "record", "listen", "transcrib", "voice", "mic", "stop", "cancel", "finish", "send"))]
-        return keep
-
-    def _rescan(self, allow_full):
-        b = None
-        if self.scope is not None:
-            try:
-                b = self._find_in(self.scope, self.SCOPE_UP + 3)
-            except Exception:
-                b = None
-        if b is None and allow_full:
-            try:   # 界面正在变化时会抛 UIA_E_ELEMENTNOTAVAILABLE，下一轮再扫即可
-                b = self._full_scan()
-            except Exception:
-                b = None
-        self.btn = b
+        return [n for n in out if n.startswith("[window") or any(k in n.lower() for k in ("dictat", "record", "listen", "transcrib", "voice", "mic", "stop", "cancel", "finish", "send"))]
 
     def _claude_running(self, now):
         if now >= self.next_proc:
             self.next_proc = now + 3
-            self.claude_up = any((p.info["name"] or "").lower() == "claude.exe" for p in psutil.process_iter(["name"]))
+            self.claude_up = bool(self._claude_pids())
         return self.claude_up
 
-    def _read(self):
+    def _read(self, with_rect=False):
         if self.btn is None:
             return None
         try:
-            name = self.btn.Element.CurrentName
+            name = self.btn.CurrentName
             if name in self.idle:
-                r = self.btn.Element.CurrentBoundingRectangle
-                self.rect = (r.left, r.top, r.right, r.bottom)
+                if with_rect or self.rect is None:   # 坐标只在核对时更新，平时只读名字
+                    r = self.btn.CurrentBoundingRectangle
+                    self.rect = (r.left, r.top, r.right, r.bottom)
                 return False
             if name in self.rec:
                 return True
@@ -202,29 +201,28 @@ class Detector:
         return None
 
     def recording(self, ducking=False):
-        """True=在录, False=没在录, None=找不到按钮。
-        开销控制：按钮在时只读缓存；定期在容器里核对一次（录音中 0.25 s，平时 2 s）；
-        按钮不在时按退避间隔重扫（0.1 s 起，最长 3 s）；Claude 没开时什么都不扫。"""
+        """True=在录, False=没在录, None=找不到按钮。"""
         now = time.time()
         if not self._claude_running(now):
-            self.btn = self.scope = self.rect = None
+            self.btn = self.rect = None
+            self.windows = []
             return None
-        if self.btn is not None and now >= self.next_verify:
-            self.next_verify = now + (0.25 if ducking else 2.0)
-            self._rescan(allow_full=False)
-        r = self._read()
+        if self.btn is not None and now >= self.next_verify:   # 防止缓存的节点已被替换却不报错
+            self.next_verify = now + (0.5 if ducking else 2.0)
+            self.btn = self._find(now)
+            fresh = True
+        else:
+            fresh = False
+        r = self._read(with_rect=fresh)
         if r is not None:
             self.backoff = 0.1
             return r
         if now >= self.next_scan:
-            self._rescan(allow_full=True)
-            r = self._read()
-            if r is None:
-                self.backoff = min(self.backoff * 2, 3.0)
-            else:
-                self.backoff = 0.1
+            self.btn = self._find(now)
+            r = self._read(with_rect=True)
+            self.backoff = 0.1 if r is not None else min(self.backoff * 2, 3.0)
             self.next_scan = now + self.backoff
-            self.next_verify = now + (0.25 if ducking else 2.0)
+            self.next_verify = now + (0.5 if ducking else 2.0)
         return r
 
 
@@ -399,7 +397,7 @@ class App:
                         if saved is not None:           # 录音中：快速轮询，结束就恢复
                             clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
                         elif self.fg_claude:            # 待命：开始由鼠标钩子即时触发，轮询可以慢一点
-                            clicked = self.click.wait(max(self.cfg["poll_ms"], 200) / 1000)
+                            clicked = self.click.wait(max(self.cfg["poll_ms"], 500) / 1000)
                         else:
                             self.wake.wait(5)           # Claude 不在前台：不轮询，等前台切换事件
                             self.wake.clear()
