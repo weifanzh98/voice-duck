@@ -67,6 +67,7 @@ Left-click toggles enable/pause. The right-click menu (labels are in Chinese) ha
 | `duck_ratio` | `0.1` | Other apps' volume while dictating = original × this |
 | `poll_ms` | `50` | How often the button is checked while dictating |
 | `exclude` | `[]` | Process names never lowered, e.g. `["claude.exe"]` to leave Claude's own sounds alone. Dictation only uses the microphone, so lowering Claude's playback doesn't affect it. |
+| `foreground_like_claude` | ASUS ScreenXpert processes | Apps that count as "Claude in front" when they have focus (mouse hook on, faster checks). ScreenXpert's floating widgets on ASUS dual-screen laptops often steal focus right after you click Claude. |
 | `idle_names` | `["Press and hold to record", "Dictate"]` | Button names meaning "not recording" |
 | `recording_names` | `["Stop dictation", "Cancel dictation", "Finish dictation"]` | Button names meaning "recording" |
 
@@ -214,6 +215,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 | `duck_ratio` | `0.1` | 听写时其他程序的音量 = 原音量 × 这个比例 |
 | `poll_ms` | `50` | 听写时多久检查一次按钮 |
 | `exclude` | `[]` | 不压低的进程名。比如想保留 Claude 自己的声音，就写 `["claude.exe"]`。听写只用麦克风，压低 Claude 的播放声音不影响录音。 |
+| `foreground_like_claude` | 华硕 ScreenXpert 的几个进程 | 这些程序在前台时也当作 Claude 在前台（挂鼠标钩子、检查更频繁）。华硕双屏本上 ScreenXpert 的置顶浮窗经常在你点 Claude 之后马上抢走焦点。 |
 | `idle_names` | `["Press and hold to record", "Dictate"]` | 表示「没在录」的按钮名字 |
 | `recording_names` | `["Stop dictation", "Cancel dictation", "Finish dictation"]` | 表示「正在录」的按钮名字 |
 

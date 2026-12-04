@@ -25,6 +25,9 @@ DEFAULT_CFG = {
     "exclude": [],              # 不压低的程序（进程名，如 "claude.exe"）
     "recording_names": ["Stop dictation", "Cancel dictation", "Finish dictation"],
     "idle_names": ["Press and hold to record", "Dictate"],  # Code 页 / Chat 页的空闲按钮
+    # 这些程序在前台时也当作 Claude 在前台（挂鼠标钩子、快速轮询）。华硕双屏本的 ScreenXpert
+    # 有置顶小浮窗，点 Claude 时常常把前台抢走，导致按下语音键时钩子没挂着。
+    "foreground_like_claude": ["asusscreenxpertreunion.exe", "asusscreenxpertvirtualinput.exe", "asusscreenxpertui.exe"],
     "config_version": 2,
 }
 
@@ -413,9 +416,11 @@ HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPAR
 WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
 
 
-def start_hooks(get_rect, on_press, on_miss, on_foreground):
+def start_hooks(get_rect, on_press, on_miss, on_foreground, fg_like=()):
     """前台窗口变化用事件通知（不轮询）；只有 Claude 在前台时才挂鼠标钩子，
-    打游戏、看视频时完全不碰鼠标输入。on_foreground(is_claude, 进程名) 在前台切换时调用。"""
+    打游戏、看视频时完全不碰鼠标输入。fg_like 里的进程在前台时也算 Claude 在前台。
+    on_foreground(is_claude, 进程名) 在前台切换时调用。"""
+    fg_like = {"claude.exe"} | {x.lower() for x in fg_like}
     user32 = ctypes.windll.user32
     user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
@@ -454,7 +459,7 @@ def start_hooks(get_rect, on_press, on_miss, on_foreground):
 
     def apply(hwnd):
         name = proc_name(hwnd)
-        fg = name == "claude.exe"
+        fg = name in fg_like
         if fg and not state["mouse"]:
             state["mouse"] = user32.SetWindowsHookExW(14, mouse_cb, None, 0)  # WH_MOUSE_LL
         elif not fg and state["mouse"]:
@@ -516,6 +521,7 @@ class App:
         self.click = threading.Event()
         self.wake = threading.Event()
         self.fg_claude = False
+        self.fg_name = ""
         self.fast_until = 0
         self.click_info = ""
         self.last_miss = None
@@ -554,11 +560,17 @@ class App:
         self.last_miss = (time.time(), pt, rect)
 
     def on_fg(self, is_claude, name):
-        if is_claude != self.fg_claude:
-            log("前台切到 Claude" if is_claude else f"前台离开 Claude → {name or '无'}")
-            if is_claude:
+        if is_claude != self.fg_claude or (is_claude and name != self.fg_name):
+            if not is_claude:
+                log(f"前台离开 Claude → {name or '无'}")
+            elif name == "claude.exe":
+                log("前台切到 Claude")
+            else:
+                log(f"前台切到 {name}（当作 Claude 在前台）")
+            if is_claude and not self.fg_claude:
                 self.fast_until = time.time() + 2   # 刚切到前台的 2 s 内快速轮询，补上钩子没赶上的那一下
         self.fg_claude = is_claude
+        self.fg_name = name
         self.wake.set()
 
     def toggle(self):
@@ -585,7 +597,8 @@ class App:
                     dk.pending = restore(json.load(open(STATE_PATH, encoding="utf-8")))
                 except Exception as e:
                     log(f"恢复残留状态失败: {e}")
-            start_hooks(lambda: det.rects if self.enabled and self.saved is None else None, self.on_press, self.on_miss, self.on_fg)
+            start_hooks(lambda: det.rects if self.enabled and self.saved is None else None, self.on_press, self.on_miss, self.on_fg,
+                        self.cfg.get("foreground_like_claude", []))
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
             was_fg = False
             try:
