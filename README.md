@@ -41,7 +41,7 @@ To run it once without autostart: `pythonw voice_duck.py` (no console window). O
 
 - **Detection**: the tool reads the name of the dictation button in Claude's window through Windows UI Automation. When idle the button is named `Press and hold to record` (Code tab) or `Dictate` (Chat tab). While recording it becomes `Stop dictation` (press and hold) or `Cancel dictation` / `Finish dictation` (click mode).
 - **Instant trigger**: while Claude is the foreground window, a low-level mouse hook ducks the moment you press the dictation button, before the button's name changes. If recording hasn't started within 1.5 s, volume is restored.
-- **Ducking**: per-app volume (Core Audio `ISimpleAudioVolume`). Every audio session except Claude's is multiplied by `duck_ratio` (default 0.1, i.e. 10%). This is proportional, not a fixed level.
+- **Ducking**: per-app volume (Core Audio `ISimpleAudioVolume`). Every audio session except Claude's is multiplied by `duck_ratio` (default 0.1, i.e. 10%). This is proportional, not a fixed level. While you dictate, sessions are rechecked every 0.5 s: an app that starts playing mid-dictation is lowered too, and an app that resets its own volume is lowered again.
 - **Safe restore**: original volumes are written to `state.json` before anything is changed, so if the tool crashes or is killed mid-dictation, the next start restores them.
 - **Why not "is the microphone in use?"** Claude keeps its microphone stream open after the first dictation, so that signal can't tell when you're actually dictating.
 - Only Claude's dictation button triggers it. Game voice chat, Discord, calls and so on don't.
@@ -76,7 +76,8 @@ For the three lists, your entries are added to the built-in defaults rather than
 The log is `voice_duck.log` in the tool's folder (tray → 打开日志). It rotates at 256 KB and keeps one old file. Log messages are in Chinese.
 
 **The icon is green but other apps weren't lowered.**
-- Only apps that already have an audio session when dictation starts are lowered. An app that starts playing in the middle of a dictation isn't.
+- Open the log. Each dictation lists every audio session with its process, volume before → after, and peak level (how loud it was at that moment). The one you heard should show a non-zero peak and be lowered.
+- If the sound is playing inside Claude itself (for example a video in Claude's built-in browser), it belongs to `claude.exe`, which is excluded by default.
 - Check the process isn't listed in `exclude`.
 - Make sure you're using the dictation button inside the Claude desktop app. Voice mode and other apps don't count.
 - The instant trigger needs a mouse press on the button. If dictation starts any other way, ducking begins at the next check, up to about half a second later.
@@ -127,7 +128,7 @@ Measured on a 16-thread laptop: about 0.3–0.5% of one CPU core while Claude is
 
 - Windows only, and only the Claude desktop app's dictation. The web version and the mobile apps aren't supported.
 - Depends on the button's accessible names in the current Claude app. A rename needs a config change (see FAQ).
-- Lowers only apps that already have an audio session when dictation starts, on any output device.
+- An app that starts playing mid-dictation is lowered within about 0.5 s, so its first moment may still be heard.
 - The tray menu and log are in Chinese.
 
 ## License
@@ -177,7 +178,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 - **检测**：通过 Windows UI Automation 读 Claude 窗口里语音按钮的名字。空闲时，Code 页叫 `Press and hold to record`，Chat 页叫 `Dictate`；录音时变成 `Stop dictation`（按住说话），或者 `Cancel dictation` / `Finish dictation`（点击模式）。
 - **即时触发**：Claude 在前台时，低级鼠标钩子在你按下语音按钮的瞬间就先压低，不等按钮名字变化。如果 1.5 秒内没有进入录音，就恢复音量。
-- **压低**：按程序分别调音量（Core Audio `ISimpleAudioVolume`），除 Claude 外每个程序的音量 × `duck_ratio`（默认 0.1，也就是 10%）。是按比例压低，不是压到固定值。
+- **压低**：按程序分别调音量（Core Audio `ISimpleAudioVolume`），除 Claude 外每个程序的音量 × `duck_ratio`（默认 0.1，也就是 10%）。是按比例压低，不是压到固定值。听写期间每 0.5 秒复查一次：中途才开始播放的程序也会被压低，自己把音量改回去的程序会被重新压低。
 - **安全恢复**：改音量前先把原音量写进 `state.json`。如果录音中途工具崩溃或被结束，下次启动时会先恢复。
 - **为什么不看「麦克风是否在用」**：Claude 第一次听写后会一直开着麦克风，靠这个判断不出你是不是正在听写。
 - 只有 Claude 的语音按钮会触发它，游戏语音、Discord、通话等都不会。
@@ -212,7 +213,8 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 日志是工具文件夹里的 `voice_duck.log`（托盘 →「打开日志」）。超过 256 KB 会轮换，只保留一个旧文件。
 
 **图标是绿的，但其他程序没被压低。**
-- 只会压低听写开始时已经有音频会话的程序；听写中途才开始播放的程序不会被压低。
+- 打开日志。每次听写都会列出所有音频会话：进程名、压之前 → 之后的音量、峰值（当时有多响）。你听到的那个应该峰值不为 0，并且被压低了。
+- 如果声音是在 Claude 里面放的（比如 Claude 自带浏览器里的视频），它属于 `claude.exe`，默认在排除名单里。
 - 看看这个程序是不是写在 `exclude` 里。
 - 确认用的是 Claude 桌面版里的语音按钮；语音模式（voice mode）和别的程序都不算。
 - 即时触发要靠鼠标按在按钮上。用其他方式开始听写时，要等下一次检查才压低，最多晚半秒左右。
@@ -251,7 +253,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 - 只支持 Windows，只支持 Claude 桌面版的听写；网页版和手机版不支持。
 - 依赖当前 Claude 版本里按钮的无障碍名字，按钮改名后要改设置（见常见问题）。
-- 只压低听写开始时已经有音频会话的程序（任何输出设备上的都算）。
+- 听写中途才开始播放的程序，约 0.5 秒内会被压低，最开始的一小段可能还是听得到。
 
 ### 许可证
 

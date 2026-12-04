@@ -2,14 +2,15 @@
 
 检测方式：用 UI Automation 读 Claude 窗口里语音按钮的名字。
   空闲时叫 "Press and hold to record"，录音时变成 "Stop dictation"。
-压低方式：对每个播放设备上除 Claude 以外的程序会话，把音量乘以 DUCK_RATIO。
+压低方式：对每个播放设备上除 Claude 以外的程序会话，把音量乘以 DUCK_RATIO；
+  录音期间新出现的会话也压低。每个会话压之前/之后的音量都写进日志。
 原音量存进 state.json，程序崩溃或被杀后下次启动会先恢复。
 """
 import json, os, sys, time, logging, ctypes, threading
 import comtypes, psutil
 import uiautomation as auto
 from comtypes import CLSCTX_ALL
-from pycaw.pycaw import IAudioSessionManager2, IAudioSessionControl2, ISimpleAudioVolume
+from pycaw.pycaw import IAudioSessionManager2, IAudioSessionControl2, ISimpleAudioVolume, IAudioMeterInformation
 from pycaw.constants import CLSID_MMDeviceEnumerator
 from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
 
@@ -52,7 +53,8 @@ def load_cfg():
 
 # ---------- 音量 ----------
 def render_sessions():
-    """遍历所有播放设备上的会话，产出 (key, 进程名, ISimpleAudioVolume)。"""
+    """遍历所有播放设备上的会话，产出 (key, pid, 进程名, ISimpleAudioVolume, 会话)。
+    读不到进程名（进程已退出或无权访问）时进程名为 None，照样压低；系统声音会话跳过。"""
     enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, CLSCTX_ALL)
     coll = enum.EnumAudioEndpoints(0, 1)  # eRender, ACTIVE
     for i in range(coll.GetCount()):
@@ -64,14 +66,28 @@ def render_sessions():
             s = se.GetSession(j)
             c = s.QueryInterface(IAudioSessionControl2)
             pid = c.GetProcessId()
-            if not pid:
+            if not pid or c.IsSystemSoundsSession() == 0:   # 系统声音会话（S_OK=是），和以前一样不动
                 continue
             try:
                 name = psutil.Process(pid).name()
             except Exception:
-                continue
+                name = None
             key = f"{devid}|{c.GetSessionInstanceIdentifier()}"
-            yield key, name, s.QueryInterface(ISimpleAudioVolume)
+            yield key, pid, name, s.QueryInterface(ISimpleAudioVolume), s
+
+
+def tag(key, pid, name):
+    """日志里标识一个会话：进程名、pid、设备 id 末尾、会话标识末尾。"""
+    dev, _, inst = key.partition("|")
+    return f"{name or '?'} pid={pid} dev=…{dev.rstrip('}')[-6:]} id=…{inst.rsplit('|', 1)[-1]}"
+
+
+def peak(s):
+    """会话当前的音量峰值（0~1），用来判断压的是不是正在出声的那个。"""
+    try:
+        return s.QueryInterface(IAudioMeterInformation).GetPeakValue()
+    except Exception:
+        return -1
 
 
 def save_state(state):
@@ -80,31 +96,77 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
-def duck(cfg):
-    excl = {x.lower() for x in cfg["exclude"]}
-    saved = {}
-    for key, name, vol in render_sessions():
-        if name.lower() in excl:
-            continue
-        v = vol.GetMasterVolume()
-        saved[key] = v
-        save_state(saved)          # 先存后改，崩溃也能恢复
-        vol.SetMasterVolume(v * cfg["duck_ratio"], None)
-    log(f"压低 {len(saved)} 个会话")
-    return saved
+class Ducker:
+    """压低 / 恢复。self.saved = {会话 key: 原音量}，同时写进 state.json。
+    录音期间每 0.5 s 调一次 check()：新出现的会话也压低；被别的程序改回去的会话重新压低。"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.saved = None
+        self.seen = set()
+        self.next_check = 0
+
+    def duck(self):
+        self.saved, self.seen = {}, set()
+        self.next_check = time.time() + 0.5
+        self._scan(initial=True)
+        log(f"压低 {len(self.saved)} 个会话")
+
+    def check(self):
+        if self.saved is None or time.time() < self.next_check:
+            return
+        self.next_check = time.time() + 0.5
+        self._scan(initial=False)
+
+    def _scan(self, initial):
+        excl = {x.lower() for x in self.cfg["exclude"]}
+        ratio = self.cfg["duck_ratio"]
+        pre = "  " if initial else "  录音中新出现："
+        for key, pid, name, vol, s in render_sessions():
+            try:
+                if key in self.saved:
+                    target = self.saved[key] * ratio
+                    cur = vol.GetMasterVolume()
+                    if abs(cur - target) > 0.005:
+                        log(f"  音量被改成了 {cur:.2f}，重新压到 {target:.2f}：{tag(key, pid, name)}")
+                        vol.SetMasterVolume(target, None)
+                    continue
+                if key in self.seen:
+                    continue
+                self.seen.add(key)
+                v = vol.GetMasterVolume()
+                if name and name.lower() in excl:
+                    log(f"{pre}跳过（在排除名单里）{tag(key, pid, name)} 音量 {v:.2f} 峰值 {peak(s):.2f}")
+                    continue
+                self.saved[key] = v
+                save_state(self.saved)          # 先存后改，崩溃也能恢复
+                vol.SetMasterVolume(v * ratio, None)
+                log(f"{pre}压低 {tag(key, pid, name)} 音量 {v:.2f}→{vol.GetMasterVolume():.2f} 峰值 {peak(s):.2f}")
+            except Exception as e:              # 一个会话出错不影响其他会话
+                log(f"  会话出错 {tag(key, pid, name)}: {e!r}")
+
+    def restore(self):
+        restore(self.saved)
+        self.saved = None
 
 
 def restore(saved):
     if not saved:
         return
-    n = 0
-    for key, name, vol in render_sessions():
-        if key in saved:
-            vol.SetMasterVolume(saved[key], None)
-            n += 1
+    left = dict(saved)
+    for key, pid, name, vol, s in render_sessions():
+        if key in left:
+            try:
+                cur = vol.GetMasterVolume()
+                vol.SetMasterVolume(left.pop(key), None)
+                log(f"  恢复 {tag(key, pid, name)} 音量 {cur:.2f}→{vol.GetMasterVolume():.2f}")
+            except Exception as e:
+                log(f"  恢复出错 {tag(key, pid, name)}: {e!r}")
+    for key in left:
+        log(f"  会话已不存在，无需恢复：{tag(key, '-', None)}")
     if os.path.exists(STATE_PATH):
         os.remove(STATE_PATH)
-    log(f"恢复 {n} 个会话")
+    log(f"恢复 {len(saved) - len(left)} 个会话")
 
 
 # ---------- 检测 ----------
@@ -389,6 +451,7 @@ class App:
                 except Exception as e:
                     log(f"恢复残留状态失败: {e}")
             det = Detector(self.cfg)
+            dk = Ducker(self.cfg)
             start_hooks(lambda: det.rect if self.enabled and self.saved is None else None, self.click.set, self.on_fg)
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
             try:
@@ -408,24 +471,24 @@ class App:
                         now = time.time()
                         if not self.enabled:
                             if saved is not None:
-                                restore(saved); saved = None
+                                dk.restore(); saved = None
                             self.saved = None
                             self.set_status("paused")
                             continue
                         if clicked and saved is None:
                             log("点到语音按钮，立即压低")
-                            saved = duck(self.cfg)
+                            dk.duck(); saved = dk.saved
                             pending_until = now + 1.5     # 1.5 秒内界面没进入录音就恢复
                         r = det.recording(ducking=saved is not None)
                         if r:
                             pending_until = None
                             if saved is None:
                                 log("开始录音")
-                                saved = duck(self.cfg)
+                                dk.duck(); saved = dk.saved
                         elif r is False and saved is not None:
                             if not (pending_until and now < pending_until):
                                 log("点了但没进入录音，恢复" if pending_until else "结束录音")
-                                restore(saved); saved = None; pending_until = None
+                                dk.restore(); saved = None; pending_until = None
                         if r is None and saved is not None and not (pending_until and now < pending_until):
                             if not lost_since:
                                 lost_since = now  # 录音中按钮找不到了，8 秒后恢复
@@ -435,9 +498,11 @@ class App:
                                 log(f"录音中找不到按钮，当前 Claude 按钮: {det.dump_buttons()}")
                             if now - lost_since > 8:
                                 log("按钮丢失，恢复音量")
-                                restore(saved); saved = None; pending_until = None
+                                dk.restore(); saved = None; pending_until = None
                         else:
                             lost_since = None
+                        if saved is not None:
+                            dk.check()              # 录音中新出现的会话也压低
                         self.saved = saved
                         none_since = (none_since or now) if r is None else None
                         if saved is not None:
@@ -450,7 +515,7 @@ class App:
                         log(f"循环出错: {e!r}")
                         time.sleep(0.1)
             finally:
-                restore(saved)
+                dk.restore()
                 log("退出")
 
     def run(self):
