@@ -39,7 +39,7 @@ To run it once without autostart: `pythonw voice_duck.py` (no console window). O
 
 ## How it works
 
-- **Detection**: the tool reads the name of the dictation button in Claude's window through Windows UI Automation. When idle the button is named `Press and hold to record` (Code tab) or `Dictate` (Chat tab). While recording it becomes `Stop dictation` (press and hold) or `Cancel dictation` / `Finish dictation` (click mode).
+- **Detection**: the tool reads the name of the dictation button in Claude's window through Windows UI Automation. When idle the button is named `Press and hold to record` (Code tab) or `Dictate` (Chat tab). While recording it becomes `Stop dictation` (press and hold) or `Cancel dictation` / `Finish dictation` (click mode). In Split View every pane has its own button; all of them are tracked, and any one of them recording counts.
 - **Instant trigger**: while Claude is the foreground window, a low-level mouse hook ducks the moment you press the dictation button, before the button's name changes. If recording hasn't started within 1.5 s, volume is restored.
 - **When Claude isn't in front** (say a game has focus on another monitor), the tool still reads the cached button name once a second, so dictation is caught within about 1 s. For the first 2 s after Claude comes to the front it checks every 50 ms, which covers the click that brought Claude forward.
 - **Ducking**: per-app volume (Core Audio `ISimpleAudioVolume`). Every app's audio session, including Claude's own playback (its built-in browser, sounds), is multiplied by `duck_ratio` (default 0.1, i.e. 10%). This is proportional, not a fixed level. While you dictate, sessions are rechecked every 0.5 s: an app that starts playing mid-dictation is lowered too, and an app that resets its own volume is lowered again.
@@ -186,7 +186,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 ### 原理
 
-- **检测**：通过 Windows UI Automation 读 Claude 窗口里语音按钮的名字。空闲时，Code 页叫 `Press and hold to record`，Chat 页叫 `Dictate`；录音时变成 `Stop dictation`（按住说话），或者 `Cancel dictation` / `Finish dictation`（点击模式）。
+- **检测**：通过 Windows UI Automation 读 Claude 窗口里语音按钮的名字。空闲时，Code 页叫 `Press and hold to record`，Chat 页叫 `Dictate`；录音时变成 `Stop dictation`（按住说话），或者 `Cancel dictation` / `Finish dictation`（点击模式）。开着 Split View 时每个窗格各有一个按钮，全部跟踪，任何一个在录音都算。
 - **即时触发**：Claude 在前台时，低级鼠标钩子在你按下语音按钮的瞬间就先压低，不等按钮名字变化。如果 1.5 秒内没有进入录音，就恢复音量。
 - **Claude 不在前台时**（比如另一块屏上的游戏占着焦点），每秒仍读一次缓存的按钮名字，最多晚约 1 秒发现。Claude 刚切到前台的 2 秒内每 50 毫秒查一次，补上把 Claude 点到前台的那一下。
 - **压低**：按程序分别调音量（Core Audio `ISimpleAudioVolume`），每个程序（包括 Claude 自己放的声音，比如自带浏览器、提示音）的音量 × `duck_ratio`（默认 0.1，也就是 10%）。是按比例压低，不是压到固定值。听写期间每 0.5 秒复查一次：中途才开始播放的程序也会被压低，自己把音量改回去的程序会被重新压低。
