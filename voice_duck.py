@@ -319,10 +319,13 @@ class Detector:
         return self.claude_up
 
     def _read(self, with_rect=False):
-        """任意一个按钮是录音名字就算在录；没有在录、至少一个是空闲名字算没在录；都读不到算 None。
-        坐标只在核对时（或还没有坐标时）更新，平时只读名字。"""
-        lost_rec = False
-        if self.rec_btn is not None:   # 先看原来在录的那个：回到空闲名字才算它录完；读不到算暂时丢失
+        """看现在界面上所有找到的语音按钮：
+        任意一个是录音名字（包括录音中单独盯着的那个，按钮数来回跳时它可能不在列表里）→ True；
+        至少读到一个、全都是空闲名字 → False，立刻算结束（Chat 录完会把 Cancel/Finish 整个换成新的 Dictate）；
+        出现不认识的名字，或一个都读不到 → None，按"按钮丢失"处理（录音中 8 s 内没回来才恢复）。
+        读不到的元素（已从界面上消失）不算数，但会触发 0.5 s 内重新找。坐标只在核对时（或还没有坐标时）更新。"""
+        unknown = False
+        if self.rec_btn is not None:
             try:
                 name = self.rec_btn.CurrentName
                 if name in self.rec:
@@ -330,33 +333,39 @@ class Detector:
                 if name in self.idle:
                     self.rec_btn = None
                 else:
-                    lost_rec = True
-            except Exception:
-                lost_rec = True
+                    unknown = True
+            except Exception:    # 元素已经没了：不再盯它，看现在的按钮
+                self.rec_btn = None
         if not self.btns:
             return None
         get_rect = with_rect or len(self.rects) != len(self.btns)
-        rects, idle, bad = [], False, False
+        rects, idle, gone = [], False, False
         for b in self.btns:
             try:
                 name = b.CurrentName
-                if name in self.rec:
-                    self.rec_btn = b
-                    return True
-                if name in self.idle:
-                    idle = True
-                    if get_rect:
+            except Exception:
+                gone = True
+                continue
+            if name in self.rec:
+                self.rec_btn = b
+                return True
+            if name in self.idle:
+                idle = True
+                if get_rect:
+                    try:
                         r = b.CurrentBoundingRectangle
                         rects.append((r.left, r.top, r.right, r.bottom))
-                    continue
-            except Exception:
-                pass
-            bad = True
+                    except Exception:
+                        pass
+            else:
+                unknown = True
         if get_rect:
             self.rects = rects
-        if bad or lost_rec:      # 有按钮读不到了或名字变了（窗格关了、界面换了）：0.5 s 内重新找
+        if gone or unknown:      # 有按钮消失了或名字变了（窗格关了、界面换了）：0.5 s 内重新找
             self.next_verify = min(self.next_verify, time.time() + 0.5)
-        if lost_rec:             # 在录的那个暂时找不到：按"按钮丢失"处理，8 s 内没回来才恢复
+        if gone and not idle and not unknown:   # 缓存的按钮全没了（Chat 录完换了新元素）：这次就马上重新找
+            self.next_scan = 0
+        if unknown:
             return None
         return False if idle else None
 
