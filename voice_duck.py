@@ -237,6 +237,7 @@ class Detector:
         self.btns = []            # 所有语音按钮（原生 IUIAutomationElement）；Split View 时每个窗格一个
         self.rects = []           # 空闲按钮的屏幕坐标 [(l, t, r, b), ...]，给鼠标钩子用
         self.count = 0            # 上次找到几个，变了就写日志
+        self.rec_btn = None       # 正在录音的那个按钮；录音中单独盯着它，按钮数来回跳也不会误判结束
         self.windows = []         # Claude 顶层窗口（原生元素）
         self.next_windows = 0
         self.next_scan = 0
@@ -320,6 +321,18 @@ class Detector:
     def _read(self, with_rect=False):
         """任意一个按钮是录音名字就算在录；没有在录、至少一个是空闲名字算没在录；都读不到算 None。
         坐标只在核对时（或还没有坐标时）更新，平时只读名字。"""
+        lost_rec = False
+        if self.rec_btn is not None:   # 先看原来在录的那个：回到空闲名字才算它录完；读不到算暂时丢失
+            try:
+                name = self.rec_btn.CurrentName
+                if name in self.rec:
+                    return True
+                if name in self.idle:
+                    self.rec_btn = None
+                else:
+                    lost_rec = True
+            except Exception:
+                lost_rec = True
         if not self.btns:
             return None
         get_rect = with_rect or len(self.rects) != len(self.btns)
@@ -328,6 +341,7 @@ class Detector:
             try:
                 name = b.CurrentName
                 if name in self.rec:
+                    self.rec_btn = b
                     return True
                 if name in self.idle:
                     idle = True
@@ -340,13 +354,17 @@ class Detector:
             bad = True
         if get_rect:
             self.rects = rects
-        if bad:                  # 有按钮读不到了或名字变了（窗格关了、界面换了）：0.5 s 内重新找
+        if bad or lost_rec:      # 有按钮读不到了或名字变了（窗格关了、界面换了）：0.5 s 内重新找
             self.next_verify = min(self.next_verify, time.time() + 0.5)
+        if lost_rec:             # 在录的那个暂时找不到：按"按钮丢失"处理，8 s 内没回来才恢复
+            return None
         return False if idle else None
 
     def recording(self, ducking=False, background=False):
         """True=在录, False=没在录, None=找不到按钮。background=Claude 不在前台：只读缓存名字，不核对。"""
         now = time.time()
+        if not ducking:
+            self.rec_btn = None
         if background and self.btns:   # 后台快路径：按钮读得到就说明 Claude 还开着，不枚举进程
             r = self._read()
             if r is not None:
