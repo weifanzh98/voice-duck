@@ -22,9 +22,10 @@ LOG_PATH = os.path.join(HERE, "voice_duck.log")
 DEFAULT_CFG = {
     "duck_ratio": 0.1,          # 录音时其他程序音量 = 原音量 x 这个比例
     "poll_ms": 50,              # 检查按钮的间隔（读缓存，几乎零开销）
-    "exclude": ["claude.exe"],  # 不压低的程序
+    "exclude": [],              # 不压低的程序（进程名，如 "claude.exe"）
     "recording_names": ["Stop dictation", "Cancel dictation", "Finish dictation"],
     "idle_names": ["Press and hold to record", "Dictate"],  # Code 页 / Chat 页的空闲按钮
+    "config_version": 2,
 }
 
 from logging.handlers import RotatingFileHandler
@@ -40,6 +41,13 @@ def load_cfg():
     if os.path.exists(CFG_PATH):
         try:
             user = json.load(open(CFG_PATH, encoding="utf-8-sig"))
+            if user.get("config_version", 1) < 2:
+                # 版本 1 默认排除 claude.exe，而且名单取并集，用户删不掉它。
+                # 版本 2 起 Claude 自己的声音（自带浏览器的视频、提示音）也压低：迁移时去掉它，想排除可以再加回去。
+                user["exclude"] = [x for x in user.get("exclude", []) if x.lower() != "claude.exe"]
+                user["config_version"] = 2
+                json.dump(user, open(CFG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                log("config.json 迁移到版本 2：claude.exe 不再默认排除")
             for k in ("recording_names", "idle_names", "exclude"):   # 名单取并集，新版本加的名字不会被旧配置盖掉
                 if k in user:
                     user[k] = list(dict.fromkeys(DEFAULT_CFG[k] + user[k]))
@@ -98,16 +106,23 @@ def save_state(state):
 
 class Ducker:
     """压低 / 恢复。self.saved = {会话 key: 原音量}，同时写进 state.json。
-    录音期间每 0.5 s 调一次 check()：新出现的会话也压低；被别的程序改回去的会话重新压低。"""
+    录音期间每 0.5 s 调一次 check()：新出现的会话也压低；被别的程序改回去的会话重新压低。
+    self.pending = 恢复时找不到的会话（比如所在的屏幕/音箱被拔掉了），留在 state.json 里，
+    待命时每 5 s 重试一次，下次压低时也一并接管。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.saved = None
+        self.pending = {}
         self.seen = set()
         self.next_check = 0
+        self.next_retry = 0
 
     def duck(self):
-        self.saved, self.seen = {}, set()
+        self.saved, self.seen = dict(self.pending), set()   # 上次没恢复的会话：照原音量算目标
+        if self.pending:
+            log(f"  上次没恢复的会话 {len(self.pending)} 个，这次一并接管")
+        self.pending = {}
         self.next_check = time.time() + 0.5
         self._scan(initial=True)
         log(f"压低 {len(self.saved)} 个会话")
@@ -146,27 +161,55 @@ class Ducker:
                 log(f"  会话出错 {tag(key, pid, name)}: {e!r}")
 
     def restore(self):
-        restore(self.saved)
+        if self.saved is not None:
+            self.pending = restore(self.saved)
         self.saved = None
 
+    def retry_pending(self):
+        """待命时调用：有没恢复的会话就每 5 s 重试一次（没有时什么都不做）。"""
+        if self.pending and self.saved is None and time.time() >= self.next_retry:
+            self.next_retry = time.time() + 5
+            self.pending = restore(self.pending, quiet=True)
 
-def restore(saved):
+
+def key_pid(key):
+    """会话标识末尾是 "%b<pid>"；取不到时返回 None。"""
+    tail = key.rsplit("%b", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def restore(saved, quiet=False):
+    """把 saved 里的会话恢复到原音量，返回还没恢复的那些（同时留在 state.json 里）。
+    会话暂时找不到（设备被拔掉）就留着等下次；进程已经退出的，会话不可能再回来，放弃。
+    quiet=True 用于定时重试：什么都没变时不写日志。"""
     if not saved:
-        return
-    left = dict(saved)
+        return {}
+    left, n, dropped = dict(saved), 0, 0
     for key, pid, name, vol, s in render_sessions():
         if key in left:
             try:
                 cur = vol.GetMasterVolume()
-                vol.SetMasterVolume(left.pop(key), None)
+                vol.SetMasterVolume(left[key], None)
                 log(f"  恢复 {tag(key, pid, name)} 音量 {cur:.2f}→{vol.GetMasterVolume():.2f}")
+                del left[key]
+                n += 1
             except Exception as e:
-                log(f"  恢复出错 {tag(key, pid, name)}: {e!r}")
-    for key in left:
-        log(f"  会话已不存在，无需恢复：{tag(key, '-', None)}")
-    if os.path.exists(STATE_PATH):
+                log(f"  恢复出错，留到下次：{tag(key, pid, name)}: {e!r}")
+    for key in list(left):
+        p = key_pid(key)
+        if p is None or not psutil.pid_exists(p):
+            log(f"  进程已退出，不再恢复：{tag(key, p, None)}")
+            del left[key]
+            dropped += 1
+        elif not quiet:
+            log(f"  会话暂时不在（所在设备可能被拔掉了），留到下次恢复：{tag(key, p, None)}")
+    if left:
+        save_state(left)
+    elif os.path.exists(STATE_PATH):
         os.remove(STATE_PATH)
-    log(f"恢复 {len(saved) - len(left)} 个会话")
+    if not quiet or n or dropped:
+        log(f"恢复 {n} 个会话" + (f"，{len(left)} 个留待下次" if left else ""))
+    return left
 
 
 # ---------- 检测 ----------
@@ -489,13 +532,13 @@ class App:
 
     def worker(self):
         with auto.UIAutomationInitializerInThread():
-            if os.path.exists(STATE_PATH):  # 上次没恢复就退出了
-                try:
-                    restore(json.load(open(STATE_PATH, encoding="utf-8")))
-                except Exception as e:
-                    log(f"恢复残留状态失败: {e}")
             det = Detector(self.cfg)
             dk = Ducker(self.cfg)
+            if os.path.exists(STATE_PATH):  # 上次没恢复就退出了，或者有会话还在等设备回来
+                try:
+                    dk.pending = restore(json.load(open(STATE_PATH, encoding="utf-8")))
+                except Exception as e:
+                    log(f"恢复残留状态失败: {e}")
             start_hooks(lambda: det.rect if self.enabled and self.saved is None else None, self.on_press, self.on_miss, self.on_fg)
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
             was_fg = False
@@ -555,6 +598,8 @@ class App:
                             lost_since = None
                         if saved is not None:
                             dk.check()              # 录音中新出现的会话也压低
+                        else:
+                            dk.retry_pending()      # 有设备被拔掉时没恢复的会话，等它回来再恢复
                         self.saved = saved
                         none_since = (none_since or now) if r is None else None
                         if saved is not None:
