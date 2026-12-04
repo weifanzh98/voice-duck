@@ -41,6 +41,7 @@ To run it once without autostart: `pythonw voice_duck.py` (no console window). O
 
 - **Detection**: the tool reads the name of the dictation button in Claude's window through Windows UI Automation. When idle the button is named `Press and hold to record` (Code tab) or `Dictate` (Chat tab). While recording it becomes `Stop dictation` (press and hold) or `Cancel dictation` / `Finish dictation` (click mode).
 - **Instant trigger**: while Claude is the foreground window, a low-level mouse hook ducks the moment you press the dictation button, before the button's name changes. If recording hasn't started within 1.5 s, volume is restored.
+- **When Claude isn't in front** (say a game has focus on another monitor), the tool still reads the cached button name once a second, so dictation is caught within about 1 s. For the first 2 s after Claude comes to the front it checks every 50 ms, which covers the click that brought Claude forward.
 - **Ducking**: per-app volume (Core Audio `ISimpleAudioVolume`). Every audio session except Claude's is multiplied by `duck_ratio` (default 0.1, i.e. 10%). This is proportional, not a fixed level. While you dictate, sessions are rechecked every 0.5 s: an app that starts playing mid-dictation is lowered too, and an app that resets its own volume is lowered again.
 - **Safe restore**: original volumes are written to `state.json` before anything is changed, so if the tool crashes or is killed mid-dictation, the next start restores them.
 - **Why not "is the microphone in use?"** Claude keeps its microphone stream open after the first dictation, so that signal can't tell when you're actually dictating.
@@ -122,7 +123,16 @@ Claude may have renamed the button. Find the new name and add it to `config.json
 
 ## Overhead
 
-Measured on a 16-thread laptop: about 0.3–0.5% of one CPU core while Claude is the foreground window, about 0 while another app is in front (no polling, and the mouse hook is removed), and about 30 MB of RAM. Foreground changes arrive through a WinEvent hook, so detecting them doesn't poll either.
+Measured on a 16-thread laptop (share of one CPU core):
+
+| State | CPU |
+|---|---|
+| Another app in front (gaming, video) | about 0–0.1% (reads one cached button name per second; no mouse hook) |
+| Claude in front, mouse still | about 0.4% |
+| Claude in front, mouse moving | about 0.8% (the low-level mouse hook runs on every mouse event) |
+| Dictating | about 1.5–2% (checks every 50 ms, only while recording) |
+
+RAM is about 30 MB. Foreground changes arrive through a WinEvent hook, so detecting them doesn't poll.
 
 ## Limitations
 
@@ -178,6 +188,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 - **检测**：通过 Windows UI Automation 读 Claude 窗口里语音按钮的名字。空闲时，Code 页叫 `Press and hold to record`，Chat 页叫 `Dictate`；录音时变成 `Stop dictation`（按住说话），或者 `Cancel dictation` / `Finish dictation`（点击模式）。
 - **即时触发**：Claude 在前台时，低级鼠标钩子在你按下语音按钮的瞬间就先压低，不等按钮名字变化。如果 1.5 秒内没有进入录音，就恢复音量。
+- **Claude 不在前台时**（比如另一块屏上的游戏占着焦点），每秒仍读一次缓存的按钮名字，最多晚约 1 秒发现。Claude 刚切到前台的 2 秒内每 50 毫秒查一次，补上把 Claude 点到前台的那一下。
 - **压低**：按程序分别调音量（Core Audio `ISimpleAudioVolume`），除 Claude 外每个程序的音量 × `duck_ratio`（默认 0.1，也就是 10%）。是按比例压低，不是压到固定值。听写期间每 0.5 秒复查一次：中途才开始播放的程序也会被压低，自己把音量改回去的程序会被重新压低。
 - **安全恢复**：改音量前先把原音量写进 `state.json`。如果录音中途工具崩溃或被结束，下次启动时会先恢复。
 - **为什么不看「麦克风是否在用」**：Claude 第一次听写后会一直开着麦克风，靠这个判断不出你是不是正在听写。
@@ -247,7 +258,16 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 ### 开销
 
-在一台 16 线程笔记本上实测：Claude 在前台时约占单核 0.3–0.5%；其他程序在前台时约为 0（不轮询，鼠标钩子也会卸掉）；内存约 30 MB。前台切换靠 WinEvent 事件通知，也不需要轮询。
+在一台 16 线程笔记本上实测（占单核的比例）：
+
+| 状态 | CPU |
+|---|---|
+| 其他程序在前台（打游戏、看视频） | 约 0–0.1%（每秒读一次缓存的按钮名字，不挂鼠标钩子） |
+| Claude 在前台，鼠标不动 | 约 0.4% |
+| Claude 在前台，鼠标在动 | 约 0.8%（低级鼠标钩子每个鼠标事件都要过一遍） |
+| 正在听写 | 约 1.5–2%（每 50 毫秒查一次，只在录音时） |
+
+内存约 30 MB。前台切换靠 WinEvent 事件通知，不需要轮询。
 
 ### 局限
 

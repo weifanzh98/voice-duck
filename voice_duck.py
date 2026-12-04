@@ -172,16 +172,21 @@ def restore(saved):
 # ---------- 检测 ----------
 from uiautomation.uiautomation import _AutomationClient
 
+import ctypes.wintypes as wt
+
 UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_ButtonControlTypeId = 30005, 30003, 50000
 TreeScope_Descendants = 4
+ENUMWINDOWSPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+_user32 = ctypes.windll.user32
 
 
 class Detector:
     """读 Claude 语音按钮的名字。
     查找用 UIA 原生 FindFirst + 名字条件：遍历在 Claude 进程里完成，本进程每次只花约 2 ms
     （以前在 Python 里逐个节点遍历，一次要 0.2~0.3 s，开销主要来自这里）。
-    平时只读缓存按钮的名字；定期用 FindFirst 核对（录音中 0.5 s，平时 2 s）；
-    找不到时按退避间隔重找（0.1 s 起，最长 3 s）；Claude 没开时什么都不做。"""
+    平时只读缓存按钮的名字；定期用 FindFirst 核对（录音中 0.5 s，Claude 在前台 2 s，
+    Claude 在后台不核对、只读名字）；找不到时按退避间隔重找（0.1 s 起，
+    最长 3 s，后台时 10 s）；Claude 没开时什么都不做。Claude 窗口用 EnumWindows 找（约 0.3 ms，UIA 根节点遍历要 26 ms）。"""
 
     def __init__(self, cfg):
         self.rec = set(cfg["recording_names"])
@@ -194,7 +199,9 @@ class Detector:
         self.next_verify = 0
         self.next_proc = 0
         self.claude_up = False
+        self.pids = set()
         self.backoff = 0.1
+        self.ua = _AutomationClient.instance().IUIAutomation
         ua = _AutomationClient.instance().IUIAutomation
         cond = None
         for n in sorted(self.rec | self.idle):
@@ -207,8 +214,22 @@ class Detector:
 
     def _refresh_windows(self, now):
         self.next_windows = now + 10
-        pids = self._claude_pids()
-        self.windows = [w.Element for w in auto.GetRootControl().GetChildren() if w.ProcessId in pids]
+        pids = self.pids or self._claude_pids()
+        hwnds = []
+        def cb(h, _):
+            if _user32.IsWindowVisible(h):
+                d = wt.DWORD()
+                _user32.GetWindowThreadProcessId(h, ctypes.byref(d))
+                if d.value in pids:
+                    hwnds.append(h)
+            return True
+        _user32.EnumWindows(ENUMWINDOWSPROC(cb), 0)
+        self.windows = []
+        for h in hwnds:
+            try:
+                self.windows.append(self.ua.ElementFromHandle(h))
+            except Exception:
+                pass
 
     def _find(self, now):
         if now >= self.next_windows or not self.windows:
@@ -243,7 +264,8 @@ class Detector:
     def _claude_running(self, now):
         if now >= self.next_proc:
             self.next_proc = now + 3
-            self.claude_up = bool(self._claude_pids())
+            self.pids = self._claude_pids()
+            self.claude_up = bool(self.pids)
         return self.claude_up
 
     def _read(self, with_rect=False):
@@ -262,14 +284,18 @@ class Detector:
             pass
         return None
 
-    def recording(self, ducking=False):
-        """True=在录, False=没在录, None=找不到按钮。"""
+    def recording(self, ducking=False, background=False):
+        """True=在录, False=没在录, None=找不到按钮。background=Claude 不在前台：只读缓存名字，不核对。"""
         now = time.time()
+        if background and self.btn is not None:   # 后台快路径：按钮读得到就说明 Claude 还开着，不枚举进程
+            r = self._read()
+            if r is not None:
+                return r
         if not self._claude_running(now):
             self.btn = self.rect = None
             self.windows = []
             return None
-        if self.btn is not None and now >= self.next_verify:   # 防止缓存的节点已被替换却不报错
+        if self.btn is not None and not background and now >= self.next_verify:   # 防止缓存的节点已被替换却不报错
             self.next_verify = now + (0.5 if ducking else 2.0)
             self.btn = self._find(now)
             fresh = True
@@ -282,14 +308,13 @@ class Detector:
         if now >= self.next_scan:
             self.btn = self._find(now)
             r = self._read(with_rect=True)
-            self.backoff = 0.1 if r is not None else min(self.backoff * 2, 3.0)
+            self.backoff = 0.1 if r is not None else min(self.backoff * 2, 10.0 if background else 3.0)
             self.next_scan = now + self.backoff
             self.next_verify = now + (0.5 if ducking else 2.0)
         return r
 
 
 # ---------- 鼠标钩子：点到语音按钮的瞬间就压低，不等界面变化 ----------
-import ctypes.wintypes as wt
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [("pt", wt.POINT), ("mouseData", wt.DWORD), ("flags", wt.DWORD),
@@ -301,9 +326,9 @@ HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPAR
 WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
 
 
-def start_hooks(get_rect, on_press, on_foreground):
+def start_hooks(get_rect, on_press, on_miss, on_foreground):
     """前台窗口变化用事件通知（不轮询）；只有 Claude 在前台时才挂鼠标钩子，
-    打游戏、看视频时完全不碰鼠标输入。on_foreground(is_claude) 在前台切换时调用。"""
+    打游戏、看视频时完全不碰鼠标输入。on_foreground(is_claude, 进程名) 在前台切换时调用。"""
     user32 = ctypes.windll.user32
     user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
@@ -321,27 +346,32 @@ def start_hooks(get_rect, on_press, on_foreground):
             if r:
                 pt = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.pt
                 if r[0] <= pt.x < r[2] and r[1] <= pt.y < r[3]:
-                    on_press()
+                    on_press((pt.x, pt.y), r)
+                else:
+                    on_miss((pt.x, pt.y), r)   # 只记下来；之后若靠轮询发现录音，再写进日志对照坐标
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     mouse_cb = HOOKPROC(mouse_proc)
 
-    def is_claude(hwnd):
+    def proc_name(hwnd):
+        if not hwnd:
+            return ""
         pid = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         try:
-            return psutil.Process(pid.value).name().lower() == "claude.exe"
+            return psutil.Process(pid.value).name().lower()
         except Exception:
-            return False
+            return "?"
 
     def apply(hwnd):
-        fg = bool(hwnd) and is_claude(hwnd)
+        name = proc_name(hwnd)
+        fg = name == "claude.exe"
         if fg and not state["mouse"]:
             state["mouse"] = user32.SetWindowsHookExW(14, mouse_cb, None, 0)  # WH_MOUSE_LL
         elif not fg and state["mouse"]:
             user32.UnhookWindowsHookEx(state["mouse"])
             state["mouse"] = None
-        on_foreground(fg)
+        on_foreground(fg, name)
 
     def win_proc(hook, event, hwnd, obj, child, thread, ms):
         apply(hwnd)
@@ -397,6 +427,9 @@ class App:
         self.click = threading.Event()
         self.wake = threading.Event()
         self.fg_claude = False
+        self.fast_until = 0
+        self.click_info = ""
+        self.last_miss = None
         self.saved = None
         self.status = "idle"
         self.icons = {k: make_icon(c) for k, c in COLORS.items()}
@@ -424,7 +457,18 @@ class App:
             log(f"压低比例改为 {r}")
         return f
 
-    def on_fg(self, is_claude):
+    def on_press(self, pt, rect):
+        self.click_info = f"点击 {pt}，按钮 {rect}"
+        self.click.set()
+
+    def on_miss(self, pt, rect):
+        self.last_miss = (time.time(), pt, rect)
+
+    def on_fg(self, is_claude, name):
+        if is_claude != self.fg_claude:
+            log("前台切到 Claude" if is_claude else f"前台离开 Claude → {name or '无'}")
+            if is_claude:
+                self.fast_until = time.time() + 2   # 刚切到前台的 2 s 内快速轮询，补上钩子没赶上的那一下
         self.fg_claude = is_claude
         self.wake.set()
 
@@ -452,23 +496,28 @@ class App:
                     log(f"恢复残留状态失败: {e}")
             det = Detector(self.cfg)
             dk = Ducker(self.cfg)
-            start_hooks(lambda: det.rect if self.enabled and self.saved is None else None, self.click.set, self.on_fg)
+            start_hooks(lambda: det.rect if self.enabled and self.saved is None else None, self.on_press, self.on_miss, self.on_fg)
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
+            was_fg = False
             try:
                 while not self.stop.is_set():
                     try:
+                        fg = self.fg_claude
                         if saved is not None:           # 录音中：快速轮询，结束就恢复
                             clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
-                        elif self.fg_claude:            # 待命：开始由鼠标钩子即时触发，轮询可以慢一点
+                        elif fg and time.time() < self.fast_until:   # 刚切到 Claude：快速轮询 2 s
+                            clicked = self.click.wait(self.cfg["poll_ms"] / 1000)
+                        elif fg:                        # 待命：开始由鼠标钩子即时触发，轮询可以慢一点
                             clicked = self.click.wait(max(self.cfg["poll_ms"], 500) / 1000)
                         else:
-                            self.wake.wait(5)           # Claude 不在前台：不轮询，等前台切换事件
+                            self.wake.wait(1)           # Claude 不在前台：每 1 s 只读一次缓存按钮的名字
                             self.wake.clear()
                             clicked = self.click.is_set()
-                            if not self.fg_claude and not clicked:
-                                continue
                         self.click.clear()
                         now = time.time()
+                        if self.fg_claude and not was_fg:   # 刚切到前台：马上核对一次按钮
+                            det.next_scan = det.next_verify = 0
+                        was_fg = self.fg_claude
                         if not self.enabled:
                             if saved is not None:
                                 dk.restore(); saved = None
@@ -476,14 +525,17 @@ class App:
                             self.set_status("paused")
                             continue
                         if clicked and saved is None:
-                            log("点到语音按钮，立即压低")
+                            log(f"点到语音按钮，立即压低（{self.click_info}）")
                             dk.duck(); saved = dk.saved
                             pending_until = now + 1.5     # 1.5 秒内界面没进入录音就恢复
-                        r = det.recording(ducking=saved is not None)
+                        r = det.recording(ducking=saved is not None, background=not self.fg_claude and saved is None)
                         if r:
                             pending_until = None
                             if saved is None:
-                                log("开始录音")
+                                log("开始录音" if self.fg_claude else "开始录音（Claude 不在前台，靠慢速轮询发现）")
+                                m = self.last_miss
+                                if m and now - m[0] < 3:   # 钩子没命中：对照最近一次点击和按钮坐标
+                                    log(f"  钩子没命中：{now - m[0]:.1f} s 前点击 {m[1]}，当时按钮 {m[2]}，现在按钮 {det.rect}")
                                 dk.duck(); saved = dk.saved
                         elif r is False and saved is not None:
                             if not (pending_until and now < pending_until):
