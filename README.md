@@ -45,7 +45,8 @@ To run it once without autostart: `pythonw voice_duck.py` (no console window). O
 - **Ducking**: per-app volume (Core Audio `ISimpleAudioVolume`). Every app's audio session, including Claude's own playback (its built-in browser, sounds), is multiplied by `duck_ratio` (default 0.1, i.e. 10%). This is proportional, not a fixed level. While you dictate, sessions are rechecked every 0.5 s: an app that starts playing mid-dictation is lowered too, and an app that resets its own volume is lowered again.
 - **Safe restore**: original volumes are written to `state.json` before anything is changed, so if the tool crashes or is killed mid-dictation, the next start restores them.
 - **Why not "is the microphone in use?"** Claude keeps its microphone stream open after the first dictation, so that signal can't tell when you're actually dictating.
-- Only Claude's dictation button triggers it. Game voice chat, Discord, calls and so on don't.
+- **Claude in Chrome**: the dictation button in the Claude extension's side panel in Google Chrome works too (same button names). Only that side panel is searched, not your other tabs; while Chrome has focus with the side panel open, the mouse hook is on as well.
+- Only Claude's dictation button triggers it. Game voice chat, Discord, calls, Google Meet and so on don't.
 
 ## Tray icon
 
@@ -67,6 +68,7 @@ Left-click toggles enable/pause. The right-click menu (labels are in Chinese) ha
 | `duck_ratio` | `0.1` | Other apps' volume while dictating = original × this |
 | `poll_ms` | `50` | How often the button is checked while dictating |
 | `exclude` | `[]` | Process names never lowered, e.g. `["claude.exe"]` to leave Claude's own sounds alone. Dictation only uses the microphone, so lowering Claude's playback doesn't affect it. |
+| `chrome_side_panel` | `true` | Also watch the Claude extension's side panel in Chrome |
 | `foreground_like_claude` | ASUS ScreenXpert processes | Apps that count as "Claude in front" when they have focus (mouse hook on, faster checks). ScreenXpert's floating widgets on ASUS dual-screen laptops often steal focus right after you click Claude. |
 | `idle_names` | `["Press and hold to record", "Dictate"]` | Button names meaning "not recording" |
 | `recording_names` | `["Stop dictation", "Cancel dictation", "Finish dictation"]` | Button names meaning "recording" |
@@ -137,7 +139,7 @@ RAM is about 30 MB. Foreground changes arrive through a WinEvent hook, so detect
 
 ## Limitations
 
-- Windows only, and only the Claude desktop app's dictation. The web version and the mobile apps aren't supported.
+- Windows only. Supported: the Claude desktop app and the Claude in Chrome side panel. claude.ai in a browser tab, other browsers and the mobile apps aren't.
 - Depends on the button's accessible names in the current Claude app. A rename needs a config change (see FAQ).
 - An app that starts playing mid-dictation is lowered within about 0.5 s, so its first moment may still be heard.
 - The tray menu and log are in Chinese.
@@ -193,7 +195,8 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 - **压低**：按程序分别调音量（Core Audio `ISimpleAudioVolume`），每个程序（包括 Claude 自己放的声音，比如自带浏览器、提示音）的音量 × `duck_ratio`（默认 0.1，也就是 10%）。是按比例压低，不是压到固定值。听写期间每 0.5 秒复查一次：中途才开始播放的程序也会被压低，自己把音量改回去的程序会被重新压低。
 - **安全恢复**：改音量前先把原音量写进 `state.json`。如果录音中途工具崩溃或被结束，下次启动时会先恢复。
 - **为什么不看「麦克风是否在用」**：Claude 第一次听写后会一直开着麦克风，靠这个判断不出你是不是正在听写。
-- 只有 Claude 的语音按钮会触发它，游戏语音、Discord、通话等都不会。
+- **Claude in Chrome**：Chrome 里 Claude 扩展侧边栏的语音按钮也支持（按钮名字一样）。只搜这个侧边栏，不碰你的其他标签页；Chrome 在前台并且开着侧边栏时，也会挂鼠标钩子。
+- 只有 Claude 的语音按钮会触发它，游戏语音、Discord、通话、Google Meet 等都不会。
 
 ### 托盘图标
 
@@ -215,6 +218,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 | `duck_ratio` | `0.1` | 听写时其他程序的音量 = 原音量 × 这个比例 |
 | `poll_ms` | `50` | 听写时多久检查一次按钮 |
 | `exclude` | `[]` | 不压低的进程名。比如想保留 Claude 自己的声音，就写 `["claude.exe"]`。听写只用麦克风，压低 Claude 的播放声音不影响录音。 |
+| `chrome_side_panel` | `true` | 也检测 Chrome 里 Claude 扩展侧边栏的语音按钮 |
 | `foreground_like_claude` | 华硕 ScreenXpert 的几个进程 | 这些程序在前台时也当作 Claude 在前台（挂鼠标钩子、检查更频繁）。华硕双屏本上 ScreenXpert 的置顶浮窗经常在你点 Claude 之后马上抢走焦点。 |
 | `idle_names` | `["Press and hold to record", "Dictate"]` | 表示「没在录」的按钮名字 |
 | `recording_names` | `["Stop dictation", "Cancel dictation", "Finish dictation"]` | 表示「正在录」的按钮名字 |
@@ -273,7 +277,7 @@ powershell -ExecutionPolicy Bypass -File install-autostart.ps1
 
 ### 局限
 
-- 只支持 Windows，只支持 Claude 桌面版的听写；网页版和手机版不支持。
+- 只支持 Windows。支持 Claude 桌面版和 Chrome 里的 Claude 侧边栏；浏览器标签页里的 claude.ai、其他浏览器和手机版不支持。
 - 依赖当前 Claude 版本里按钮的无障碍名字，按钮改名后要改设置（见常见问题）。
 - 听写中途才开始播放的程序，约 0.5 秒内会被压低，最开始的一小段可能还是听得到。
 

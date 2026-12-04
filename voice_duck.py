@@ -28,6 +28,7 @@ DEFAULT_CFG = {
     # 这些程序在前台时也当作 Claude 在前台（挂鼠标钩子、快速轮询）。华硕双屏本的 ScreenXpert
     # 有置顶小浮窗，点 Claude 时常常把前台抢走，导致按下语音键时钩子没挂着。
     "foreground_like_claude": ["asusscreenxpertreunion.exe", "asusscreenxpertvirtualinput.exe", "asusscreenxpertui.exe"],
+    "chrome_side_panel": True,  # 也检测 Chrome 里 Claude 扩展（Claude for Chrome）侧边栏的语音按钮
     "config_version": 2,
 }
 
@@ -223,6 +224,23 @@ import ctypes.wintypes as wt
 UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_ButtonControlTypeId = 30005, 30003, 50000
 TreeScope_Descendants = 4
 ENUMWINDOWSPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+UIA_ClassNamePropertyId, UIA_DocumentControlTypeId, TreeScope_Children = 30012, 50030, 2
+# Chrome 窗口里侧边栏的位置（浏览器界面层，按类名一层层往下找，不碰网页内容）
+CHROME_SIDEPANEL_PATH = ["BrowserRootView", "NonClientView", "BrowserFrameViewWin", "BrowserView", "SidePanel", "ContentParentView"]
+
+
+def count_render_hwnds(hwnd):
+    """Chrome 窗口里可见的网页内容子窗口数（纯 Win32，约 0.1 ms）；开关侧边栏时会变。"""
+    n = [0]
+    buf = ctypes.create_unicode_buffer(64)
+    def cb(h, _):
+        if _user32.IsWindowVisible(h):
+            _user32.GetClassNameW(h, buf, 64)
+            if buf.value == "Chrome_RenderWidgetHostHWND":
+                n[0] += 1
+        return True
+    _user32.EnumChildWindows(hwnd, ENUMWINDOWSPROC(cb), 0)
+    return n[0]
 _user32 = ctypes.windll.user32
 
 
@@ -248,9 +266,16 @@ class Detector:
         self.next_proc = 0
         self.claude_up = False
         self.pids = set()
+        self.chrome_pids = set()
+        self.chrome = cfg.get("chrome_side_panel", True)
+        self.panels = 0           # 找到几个 Chrome 里的 Claude 侧边栏
+        self.panel_cache = {}     # Chrome 窗口 hwnd -> (网页子窗口数, 侧边栏文档或 None)；子窗口数没变就不重新找
+        self.force = False        # 下次 recording() 强制重新找窗口和按钮（kick()）
         self.backoff = 0.1
         self.ua = _AutomationClient.instance().IUIAutomation
         ua = _AutomationClient.instance().IUIAutomation
+        self.chrome_path = [ua.CreatePropertyCondition(UIA_ClassNamePropertyId, c) for c in CHROME_SIDEPANEL_PATH]
+        self.doc_cond = ua.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_DocumentControlTypeId)
         cond = None
         for n in sorted(self.rec | self.idle):
             c = ua.CreatePropertyCondition(UIA_NamePropertyId, n)
@@ -260,16 +285,48 @@ class Detector:
     def _claude_pids(self):
         return {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() == "claude.exe"}
 
+    def _pids(self):
+        claude, chrome = set(), set()
+        for p in psutil.process_iter(["name"]):
+            n = (p.info["name"] or "").lower()
+            if n == "claude.exe":
+                claude.add(p.pid)
+            elif n == "chrome.exe" and self.chrome:
+                chrome.add(p.pid)
+        return claude, chrome
+
+    def kick(self):
+        """下次检测时马上重新找窗口和按钮（前台切到 Chrome、Chrome 开关了侧边栏时调用）。"""
+        self.force = True
+
+    def _chrome_panel(self, hwnd):
+        """Chrome 窗口里如果开着 Claude 扩展的侧边栏，返回侧边栏的网页文档；否则 None。"""
+        try:
+            e = self.ua.ElementFromHandle(hwnd)
+            for c in self.chrome_path:
+                e = e.FindFirst(TreeScope_Children, c)
+                if not e:
+                    return None
+            d = e.FindFirst(TreeScope_Children, self.doc_cond)
+            return d if d and (d.CurrentName or "").startswith("Claude") else None
+        except Exception:
+            return None
+
     def _refresh_windows(self, now):
+        """搜索范围：Claude 桌面版的顶层窗口 + Chrome 里 Claude 侧边栏的文档（只搜这一个文档，不扫整个 Chrome）。"""
         self.next_windows = now + 10
-        pids = self.pids or self._claude_pids()
-        hwnds = []
+        if not (self.pids or self.chrome_pids):
+            self.pids, self.chrome_pids = self._pids()
+        pids, chrome = self.pids, self.chrome_pids
+        hwnds, chrome_hwnds = [], []
         def cb(h, _):
             if _user32.IsWindowVisible(h):
                 d = wt.DWORD()
                 _user32.GetWindowThreadProcessId(h, ctypes.byref(d))
                 if d.value in pids:
                     hwnds.append(h)
+                elif d.value in chrome and _user32.GetWindowTextLengthW(h) > 0:
+                    chrome_hwnds.append(h)
             return True
         _user32.EnumWindows(ENUMWINDOWSPROC(cb), 0)
         self.windows = []
@@ -278,6 +335,24 @@ class Detector:
                 self.windows.append(self.ua.ElementFromHandle(h))
             except Exception:
                 pass
+        cache, panels = {}, []
+        for h in chrome_hwnds:
+            n = count_render_hwnds(h)
+            hit = self.panel_cache.get(h)
+            d = hit[1] if hit and hit[0] == n else self._chrome_panel(h)
+            if d is not None:
+                try:
+                    d.CurrentName        # 缓存的文档还活着吗
+                except Exception:
+                    d = self._chrome_panel(h)
+            cache[h] = (n, d)
+            if d is not None:
+                panels.append(d)
+        self.panel_cache = cache
+        if len(panels) != self.panels:
+            self.panels = len(panels)
+            log(f"Chrome 里的 Claude 侧边栏：{len(panels)} 个")
+        self.windows += panels
 
     def _find(self, now):
         """FindAll：一次调用找出所有窗口里的语音按钮（开销和 FindFirst 相当，约 1.5 ms）。"""
@@ -317,8 +392,8 @@ class Detector:
     def _claude_running(self, now):
         if now >= self.next_proc:
             self.next_proc = now + 3
-            self.pids = self._claude_pids()
-            self.claude_up = bool(self.pids)
+            self.pids, self.chrome_pids = self._pids()
+            self.claude_up = bool(self.pids or self.chrome_pids)
         return self.claude_up
 
     def _read(self, with_rect=False):
@@ -377,6 +452,10 @@ class Detector:
         now = time.time()
         if not ducking:
             self.rec_btn = None
+        if self.force:            # kick()：这次当作前台，马上重新找窗口和按钮
+            self.force = False
+            background = False
+            self.next_windows = self.next_proc = self.next_scan = self.next_verify = 0
         if background and self.btns:   # 后台快路径：按钮读得到就说明 Claude 还开着，不枚举进程
             r = self._read()
             if r is not None:
@@ -416,11 +495,14 @@ HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPAR
 WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
 
 
-def start_hooks(get_rect, on_press, on_miss, on_foreground, fg_like=()):
-    """前台窗口变化用事件通知（不轮询）；只有 Claude 在前台时才挂鼠标钩子，
-    打游戏、看视频时完全不碰鼠标输入。fg_like 里的进程在前台时也算 Claude 在前台。
-    on_foreground(is_claude, 进程名) 在前台切换时调用。"""
-    fg_like = {"claude.exe"} | {x.lower() for x in fg_like}
+WM_REAPPLY = 0x8001   # WM_APP + 1：让钩子线程按当前前台重新决定挂不挂钩子
+
+
+def start_hooks(get_rect, on_press, on_miss, on_foreground, wants_hook):
+    """前台窗口变化用事件通知（不轮询）；只有 wants_hook(前台进程名) 为真时才挂鼠标钩子
+    （Claude、ScreenXpert、开着 Claude 侧边栏的 Chrome），打游戏时完全不碰鼠标输入。
+    on_foreground(算不算 Claude 在前台, 进程名, hwnd) 在前台切换时调用。
+    返回 reapply()：条件变了（比如 Chrome 开关了侧边栏）时调用，按当前前台重新决定。"""
     user32 = ctypes.windll.user32
     user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
     user32.CallNextHookEx.restype = ctypes.c_ssize_t
@@ -430,7 +512,7 @@ def start_hooks(get_rect, on_press, on_miss, on_foreground, fg_like=()):
     user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, WINEVENTPROC, wt.DWORD, wt.DWORD, wt.DWORD]
     user32.SetWinEventHook.restype = wt.HANDLE
     user32.GetForegroundWindow.restype = wt.HWND
-    state = {"mouse": None}
+    state = {"mouse": None, "tid": None}
 
     def mouse_proc(code, wparam, lparam):
         if code == 0 and wparam == 0x0201:  # WM_LBUTTONDOWN
@@ -459,13 +541,13 @@ def start_hooks(get_rect, on_press, on_miss, on_foreground, fg_like=()):
 
     def apply(hwnd):
         name = proc_name(hwnd)
-        fg = name in fg_like
+        fg = wants_hook(name)
         if fg and not state["mouse"]:
             state["mouse"] = user32.SetWindowsHookExW(14, mouse_cb, None, 0)  # WH_MOUSE_LL
         elif not fg and state["mouse"]:
             user32.UnhookWindowsHookEx(state["mouse"])
             state["mouse"] = None
-        on_foreground(fg, name)
+        on_foreground(fg, name, hwnd)
 
     def win_proc(hook, event, hwnd, obj, child, thread, ms):
         apply(hwnd)
@@ -474,16 +556,25 @@ def start_hooks(get_rect, on_press, on_miss, on_foreground, fg_like=()):
 
     def run():
         run.refs = (mouse_cb, win_cb)  # 防止被回收
+        state["tid"] = ctypes.windll.kernel32.GetCurrentThreadId()
         # EVENT_SYSTEM_FOREGROUND=3, WINEVENT_OUTOFCONTEXT=0
         if not user32.SetWinEventHook(3, 3, None, win_cb, 0, 0, 0):
             log("前台事件钩子安装失败")
         apply(user32.GetForegroundWindow())
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_REAPPLY:
+                apply(user32.GetForegroundWindow())
+                continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+    def reapply():
+        if state["tid"]:
+            user32.PostThreadMessageW(state["tid"], WM_REAPPLY, 0, 0)
+
     threading.Thread(target=run, daemon=True).start()
+    return reapply
 
 
 def single_instance():
@@ -522,6 +613,10 @@ class App:
         self.wake = threading.Event()
         self.fg_claude = False
         self.fg_name = ""
+        self.fg_hwnd = None
+        self.kick_chrome = False
+        self.det = None
+        self.fg_like = {"claude.exe"} | {x.lower() for x in self.cfg.get("foreground_like_claude", [])}
         self.fast_until = 0
         self.click_info = ""
         self.last_miss = None
@@ -559,7 +654,16 @@ class App:
     def on_miss(self, pt, rect):
         self.last_miss = (time.time(), pt, rect)
 
-    def on_fg(self, is_claude, name):
+    def wants_hook(self, name):
+        """这个程序在前台时算不算 Claude 在前台（挂钩子、按前台频率轮询）。"""
+        if name in self.fg_like:
+            return True
+        return name == "chrome.exe" and self.det is not None and self.det.panels > 0
+
+    def on_fg(self, is_claude, name, hwnd=None):
+        if name == "chrome.exe" and (name != self.fg_name or hwnd != self.fg_hwnd):
+            self.kick_chrome = True     # 切到 Chrome（或另一个 Chrome 窗口）：马上看看有没有 Claude 侧边栏
+        self.fg_hwnd = hwnd
         if is_claude != self.fg_claude or (is_claude and name != self.fg_name):
             if not is_claude:
                 log(f"前台离开 Claude → {name or '无'}")
@@ -591,14 +695,16 @@ class App:
     def worker(self):
         with auto.UIAutomationInitializerInThread():
             det = Detector(self.cfg)
+            self.det = det
             dk = Ducker(self.cfg)
             if os.path.exists(STATE_PATH):  # 上次没恢复就退出了，或者有会话还在等设备回来
                 try:
                     dk.pending = restore(json.load(open(STATE_PATH, encoding="utf-8")))
                 except Exception as e:
                     log(f"恢复残留状态失败: {e}")
-            start_hooks(lambda: det.rects if self.enabled and self.saved is None else None, self.on_press, self.on_miss, self.on_fg,
-                        self.cfg.get("foreground_like_claude", []))
+            reapply = start_hooks(lambda: det.rects if self.enabled and self.saved is None else None, self.on_press, self.on_miss,
+                                  self.on_fg, self.wants_hook)
+            last_panels, last_rwhh, next_rwhh = 0, None, 0
             saved, lost_since, none_since, pending_until = None, None, time.time(), None
             was_fg = False
             try:
@@ -620,6 +726,15 @@ class App:
                         if self.fg_claude and not was_fg:   # 刚切到前台：马上核对一次按钮
                             det.next_scan = det.next_verify = 0
                         was_fg = self.fg_claude
+                        if self.kick_chrome:
+                            self.kick_chrome = False
+                            det.kick()
+                        if det.chrome and self.fg_name == "chrome.exe" and now >= next_rwhh:
+                            next_rwhh = now + 1         # Chrome 在前台：网页子窗口数变了，可能开关了侧边栏
+                            n = (self.fg_hwnd, count_render_hwnds(self.fg_hwnd))
+                            if n != last_rwhh:
+                                last_rwhh = n
+                                det.kick()
                         if not self.enabled:
                             if saved is not None:
                                 dk.restore(); saved = None
@@ -631,6 +746,9 @@ class App:
                             dk.duck(); saved = dk.saved
                             pending_until = now + 1.5     # 1.5 秒内界面没进入录音就恢复
                         r = det.recording(ducking=saved is not None, background=not self.fg_claude and saved is None)
+                        if det.panels != last_panels:   # Chrome 侧边栏开了/关了：重新决定挂不挂钩子
+                            last_panels = det.panels
+                            reapply()
                         if r:
                             pending_until = None
                             if saved is None:
